@@ -1,234 +1,227 @@
-<table>
-<tr>
-<td><img src="./assets/logo.svg" alt="flight-shield logo" width="60" /></td>
-<td><h1>flight-shield</h1></td>
-</tr>
-</table>
+# <img src="./assets/logo.svg" alt="" width="32" height="32" align="absmiddle" /> flight-shield
 
-Zero-dependency request coalescing, cache-stampede prevention, and adaptive batching for Node.js.
+`flight-shield` helps protect Node.js services from redundant upstream I/O by coalescing concurrent identical requests, guarding caches against stampedes, and micro-batching sequential reads. It has zero runtime dependencies, targets Node.js 20+, and ships ESM and CJS builds with TypeScript types.
 
-[![npm](https://img.shields.io/npm/v/flight-shield?color=22c55e&label=npm)](https://www.npmjs.com/package/flight-shield)
-[![node](https://img.shields.io/badge/node-%3E%3D20-333)](https://nodejs.org)
-[![zero dependencies](https://img.shields.io/badge/zero-dependencies-orange)](#install)
-[![tests](https://img.shields.io/badge/tests-63%20passing-brightgreen)](./test)
-[![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
-
----
-
-## Install
+## Quick start
 
 ```sh
 npm install flight-shield
 ```
 
-## Quick Start
-
 ```ts
-import { singleFlight, StampedeShield, MemoryCacheAdapter, BatchFlight } from 'flight-shield';
+import {
+  singleFlight,
+  StampedeShield,
+  MemoryCacheAdapter,
+  BatchFlight,
+} from "flight-shield";
 
-// 1 — Collapse N concurrent identical calls into 1
-const user = await singleFlight.do(`user:${id}`, (signal) => db.getUser(id, signal));
-
-// 2 — SWR cache: serve stale instantly, refresh once in background
-const shield = new StampedeShield(new MemoryCacheAdapter());
-const product = await shield.getOrSet(`product:${id}`, (signal) => db.getProduct(id, signal), {
-  ttlMs: 30_000,
-  staleTtlMs: 120_000,
-});
-
-// 3 — Batch N individual loads into one upstream call
-const users = new BatchFlight<number, User>((ids) => db.getUsers(ids), { maxBatchSize: 50 });
-const alice = await users.load(1);
-```
-
----
-
-## Table of Contents
-
-- [SingleFlight](#singleflight)
-- [StampedeShield](#stampeadeshield)
-  - [shouldCache](#shouldcache--skip-caching-bad-values)
-  - [Dynamic ttlMs](#dynamic-ttlms--value-based-ttl)
-  - [waitUntil](#waituntil--serverless-background-refresh)
-  - [softPurge](#softpurge--stampede-safe-invalidation)
-  - [Redis adapter](#redis-adapter)
-- [BatchFlight](#batchflight)
-- [serializeKey](#serializekey)
-- [Benchmark](#benchmark)
-- [API Reference](#api-reference)
-- [Error behavior](#error-behavior)
-- [FAQ](#faq)
-
----
-
-## SingleFlight
-
-> `singleFlight` · `SingleFlight` · `defaultSingleFlight`
-
-When *N* concurrent callers request the same key, **one** upstream call is made. All *N* callers receive the same resolved value. Subsequent calls for the same key after resolution each trigger a fresh upstream call.
-
-```ts
-import { singleFlight } from 'flight-shield';
-
+// 1. Coalesce concurrent identical calls into one upstream execution
 const user = await singleFlight.do(
   `user:${id}`,
   (signal) => db.getUser(id, signal),
-  { timeoutMs: 2_000, clone: true },
+);
+
+// 2. Cache with stale-while-revalidate and XFetch stampede protection
+const shield = new StampedeShield(new MemoryCacheAdapter());
+const product = await shield.getOrSet(
+  `product:${id}`,
+  (signal) => db.getProduct(id, signal),
+  { ttlMs: 30_000, staleTtlMs: 120_000 },
+);
+
+// 3. Collect individual loads in a window into one batch request
+const userBatch = new BatchFlight<number, User>(
+  (ids, signal) => db.getUsersByIds(ids, signal),
+  { maxBatchSize: 50, maxWindowMs: 10 },
+);
+const alice = await userBatch.load(1);
+```
+
+See the reference sections below for full API documentation, adapters, error contracts, and agent integration notes.
+
+## Configuration
+
+Every primitive exposes per-call or per-instance options with safe defaults:
+
+```ts
+// SingleFlight: isolate caller references and bound flight lifetime
+const user = await singleFlight.do(
+  `user:${id}`,
+  (signal) => db.getUser(id, signal),
+  { timeoutMs: 2_000, clone: true, maxFlightWindowMs: 500 },
+);
+
+// StampedeShield: dynamic TTL, miss filtering, serverless keepalive, soft purge
+const item = await shield.getOrSet(
+  `item:${id}`,
+  (signal) => db.getItem(id, signal),
+  {
+    ttlMs: (val) => (val === null ? 5_000 : 300_000),
+    staleTtlMs: 120_000,
+    beta: 1,
+    shouldCache: (val) => val !== null,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    onBackgroundError: (err, key) => logger.warn({ err, key }),
+  },
+);
+await shield.softPurge(`item:${id}`);
+
+// BatchFlight: control batch ceiling, collection window, and key identity
+const batch = new BatchFlight<string, Record>(
+  (keys, signal) => fetchRecords(keys, signal),
+  { maxBatchSize: 50, maxWindowMs: 10, timeoutMs: 3_000 },
 );
 ```
 
-**`clone: true`** — each caller gets a deep copy via `structuredClone` (falls back to JSON → identity for non-transferable values). Prevents shared-reference mutation bugs across callers.
+---
 
-#### Wrap any async function
+## Documentation
+
+<details>
+<summary>SingleFlight — concurrent call deduplication and lifecycle control</summary>
+
+Collapses concurrent calls sharing the same string `key` into a single execution of `fn`. Subsequent calls made after the active flight settles start a new flight.
+
+### Signatures
 
 ```ts
-import { singleFlight } from 'flight-shield';
+class SingleFlight {
+  get inFlightCount(): number;
+  do<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<T>;
+  doWithMeta<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<FlightResult<T>>;
+  wrap<Args extends unknown[], T>(
+    fn: (...args: Args) => Promise<T>,
+    options?: FlightOptions<T> & { keyFn?: (...args: Args) => string },
+  ): (...args: Args) => Promise<T>;
+  forget(key: string): boolean;
+  abort(key: string): boolean;
+}
 
-const getUser = singleFlight.wrap(
+export const defaultSingleFlight: SingleFlight;
+export const singleFlight: SingleFlight; // alias of defaultSingleFlight
+```
+
+### Options (`FlightOptions<T>`)
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `timeoutMs` | `number` | `undefined` | Aborts the internal `AbortSignal` after `timeoutMs` ms and rejects all waiters. Must be finite and `>= 0`. |
+| `clone` | `boolean \| ((val: T) => T)` | `false` | Clones the resolved value per caller (including initiator). `true` uses `structuredClone`, falling back to `JSON.parse(JSON.stringify(v))`, then identity if uncloneable. |
+| `maxFlightWindowMs` | `number` | `undefined` | Evicts the active key from the in-flight map after `maxFlightWindowMs` ms without aborting running work; subsequent callers start a new flight. Timer is `.unref()`'d. |
+
+### `FlightResult<T>`
+
+| Field | Type | Description |
+|---|---|---|
+| `value` | `T` | Resolved payload for this caller. |
+| `shared` | `boolean` | `true` when `coalescedCount > 1`. |
+| `coalescedCount` | `number` | Total callers attached to this flight. |
+
+### `wrap()`, `forget()`, and `abort()`
+
+```ts
+// Preserves `this` context for class/object methods and distinguishes
+// `fn()` from `fn(undefined)` when `keyFn` is omitted.
+const loadUser = singleFlight.wrap(
   async (id: string) => db.getUser(id),
   { keyFn: (id) => `user:${id}`, clone: true },
 );
 
-// Concurrent calls with the same id coalesce automatically
-const [a, b] = await Promise.all([getUser('42'), getUser('42')]);
+// forget(key): evicts key from in-flight map without aborting waiters
+// (subsequent callers start a fresh flight; current waiters finish undisturbed).
+singleFlight.forget("user:42");
+
+// abort(key): evicts key AND aborts the AbortController, rejecting all waiters.
+singleFlight.abort("user:42");
 ```
 
-#### Inspect coalescing metadata
+Note: `wrap(fn)` invokes `fn.apply(receiver, args)` with the original call arguments (it does not inject `signal` into `fn`'s arguments). Use `singleFlight.do(key, (signal) => ...)` when the upstream needs cancellation propagation.
+
+</details>
+
+<details>
+<summary>StampedeShield and CacheAdapter — SWR, XFetch, shouldCache, dynamic ttlMs, waitUntil, softPurge</summary>
+
+Provides a stale-while-revalidate (SWR) cache layer with XFetch probabilistic early-expiry and in-flight coalescing via `SingleFlight`.
+
+### Signatures
 
 ```ts
-const { value, shared, coalescedCount } = await singleFlight.doWithMeta(
-  `user:${id}`,
-  (signal) => db.getUser(id, signal),
-);
-// shared         → true if this caller piggybacked on an in-flight request
-// coalescedCount → total number of callers that shared this flight
+class StampedeShield<T> {
+  readonly cache: CacheAdapter<T>;
+  readonly singleFlight: SingleFlight;
+
+  constructor(cache?: CacheAdapter<T>, singleFlightInstance?: SingleFlight);
+  getOrSet(
+    key: string,
+    loader: (signal: AbortSignal) => Promise<T>,
+    options?: ShieldOptions<T>,
+  ): Promise<T>;
+  softPurge(key: string): Promise<void>;
+}
 ```
 
-#### Evict or cancel a key
+### Options (`ShieldOptions<T>` extends `FlightOptions<T>`)
+
+| Option | Type | Default | Behavior |
+|---|---|---|---|
+| `ttlMs` | `number \| ((value: T) => number)` | `60_000` | Fresh lifetime in ms. Function form computes TTL after `loader` resolves; returning `0` skips caching; returning negative or non-finite throws `RangeError`. |
+| `staleTtlMs` | `number` | `0` | Additional stale-serving window in ms after `ttlMs`. Total store lifetime passed to `CacheAdapter.set` is `resolvedTtlMs + staleTtlMs`. |
+| `beta` | `number` | `1` | XFetch aggressiveness (`0` disables probabilistic early refresh). Finite and `>= 0`. |
+| `shouldCache` | `(value: T) => boolean` | `undefined` | Evaluated after `loader` resolves. Returning `false` returns `value` to callers without storing it in `cache`. |
+| `waitUntil` | `(promise: Promise<unknown>) => void` | `undefined` | Receives background refresh promises so serverless runtimes (Cloudflare Workers, Vercel, Next.js `unstable_after`) do not terminate refreshes early. |
+| `onBackgroundError` | `(error: unknown, key: string) => void \| Promise<void>` | `undefined` | Invoked if a background refresh rejects; omissions and throws inside this hook are caught safely. |
+| `clone` | `boolean \| ((val: T) => T)` | `false` | Applied once when `getOrSet` returns cached or loaded values. |
+| `timeoutMs` | `number` | `undefined` | Aborts the `loader` `AbortSignal` via `SingleFlight`. |
+| `maxFlightWindowMs` | `number` | `undefined` | Forwarded to `SingleFlight` for foreground loads. |
+
+### `softPurge(key)` invalidation
+
+Use `shield.softPurge(key)` after writes instead of `cache.delete(key)` when `staleTtlMs > 0`. It rewrites `envelope.expiry = 0` while keeping `envelope.staleExpiry` and remaining `pxMs` intact (or deletes the entry if `staleExpiry` has already elapsed). The next read returns stale data immediately and initiates one background refresh.
+
+### `CacheAdapter<T>`, `ShieldEnvelope<T>`, and `MemoryCacheAdapter<T>`
 
 ```ts
-singleFlight.forget(key); // evict the key; existing callers still finish normally
-singleFlight.abort(key);  // hard-cancel the flight; all waiters receive an error
+interface ShieldEnvelope<T> {
+  value: T;
+  deltaMs: number;
+  expiry: number;
+  staleExpiry: number;
+}
+
+interface CacheAdapter<T> {
+  get(key: string): ShieldEnvelope<T> | null | undefined | Promise<ShieldEnvelope<T> | null | undefined>;
+  set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): void | Promise<void>;
+  delete(key: string): void | Promise<void>;
+}
 ```
 
----
+Contract for custom adapters:
+- Always expire stored entries using `pxMs` (equal to `ttlMs + staleTtlMs`), not `envelope.expiry`. Using `envelope.expiry` drops stale entries before the stale window runs.
+- Return `undefined` or `null` on a miss.
 
-## StampedeShield
+`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries })`, default `1_000`, positive safe integer). `cache.size` evicts expired entries before returning count.
 
-> `StampedeShield` · `MemoryCacheAdapter`
+### Redis adapter examples
 
-SWR (stale-while-revalidate) cache layer with XFetch probabilistic early-expiry. Serves stale data instantly while exactly **one** background refresh runs. Prevents cache stampedes on key expiry.
-
-```ts
-import { StampedeShield, MemoryCacheAdapter } from 'flight-shield';
-
-const shield = new StampedeShield(new MemoryCacheAdapter(10_000));
-
-const product = await shield.getOrSet(
-  `product:${id}`,
-  (signal) => db.getProduct(id, signal),
-  {
-    ttlMs: 30_000,        // fresh for 30 s
-    staleTtlMs: 120_000,  // serve stale for 2 min while refreshing in background
-    beta: 1,              // XFetch aggressiveness (0 = off, higher = earlier refresh)
-    clone: true,
-    onBackgroundError: (err, key) => logger.warn({ err, key }),
-  },
-);
-```
-
-`beta` controls the [XFetch algorithm](https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf): it probabilistically triggers a background refresh *before* the TTL expires, eliminating the thundering herd on the TTL boundary entirely.
-
----
-
-### `shouldCache` — skip caching bad values
-
-Prevents cache-penetration: without this, bots hammering `user:999999` cache every `null` miss for the full TTL, crowding out real entries.
+Using `redis` (node-redis v4+):
 
 ```ts
-const user = await shield.getOrSet(`user:${id}`, () => db.getUser(id), {
-  ttlMs: 60_000,
-  shouldCache: (value) => value !== null,
-  // → null/miss results are NOT stored; next call hits the loader again
-});
-```
-
----
-
-### Dynamic `ttlMs` — value-based TTL
-
-```ts
-const user = await shield.getOrSet(`user:${id}`, () => db.getUser(id), {
-  ttlMs: (value) => value === null ? 5_000 : 300_000,
-  // → 5 s for a miss, 5 min for a real object
-  staleTtlMs: 120_000,
-});
-```
-
-Returning `0` from the function skips caching entirely for that value.
-
----
-
-### `waitUntil` — serverless background refresh
-
-Vercel, Cloudflare Workers, and Next.js App Router **terminate background promises** when the HTTP response is sent. Without `waitUntil`, the SWR refresh is silently killed mid-flight.
-
-```ts
-// Next.js App Router
-import { unstable_after as waitUntil } from 'next/server';
-await shield.getOrSet(key, loader, { ttlMs: 60_000, staleTtlMs: 300_000, waitUntil });
-
-// Cloudflare Workers
-export default {
-  fetch(req, env, ctx) {
-    return shield.getOrSet(key, loader, {
-      ttlMs: 60_000,
-      waitUntil: ctx.waitUntil.bind(ctx),
-    });
-  },
-};
-```
-
----
-
-### `softPurge` — stampede-safe invalidation
-
-After a mutation, `cache.delete(key)` removes the entry entirely. The next burst of readers all miss simultaneously and stampede the DB.
-
-`softPurge` zeroes the *fresh* window (`expiry = 0`) while keeping the *stale* window alive. The next read returns the stale value instantly and kicks off **exactly one** background refresh.
-
-```ts
-// ❌ causes stampede on the next read burst
-await cache.delete(`product:${id}`);
-
-// ✅ serves stale instantly, one background refresh, no stampede
-await shield.softPurge(`product:${id}`);
-```
-
-`softPurge` on a missing or already-expired key is a safe no-op.
-
----
-
-### Redis adapter
-
-Implement the three-method `CacheAdapter<T>` interface to plug in any external store.
-
-```ts
-import { createClient } from 'redis';
-import type { CacheAdapter, ShieldEnvelope } from 'flight-shield';
+import { createClient } from "redis";
+import { StampedeShield, type CacheAdapter, type ShieldEnvelope } from "flight-shield";
 
 const redis = createClient();
 
-class RedisAdapter<T> implements CacheAdapter<T> {
+class RedisCacheAdapter<T> implements CacheAdapter<T> {
   async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
     const raw = await redis.get(key);
     return raw ? (JSON.parse(raw) as ShieldEnvelope<T>) : undefined;
   }
 
   async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
-    // pxMs = ttlMs + staleTtlMs — the total physical lifetime the entry must stay alive
-    // Use pxMs here, NOT envelope.expiry — the stale window requires the full duration
-    await redis.set(key, JSON.stringify(envelope), { PX: pxMs });
+    if (pxMs <= 0) return;
+    await redis.set(key, JSON.stringify(envelope), { PX: Math.ceil(pxMs) });
   }
 
   async delete(key: string): Promise<void> {
@@ -236,181 +229,169 @@ class RedisAdapter<T> implements CacheAdapter<T> {
   }
 }
 
-const shield = new StampedeShield(new RedisAdapter());
+export const shield = new StampedeShield(new RedisCacheAdapter());
 ```
 
----
-
-## BatchFlight
-
-> `BatchFlight`
-
-Collects individual `.load(key)` calls within a configurable time window and fires **one** batched upstream call. Duplicate keys within the same window are deduplicated — `batchFn` receives each key exactly once. Per-item errors do not fail the whole batch.
+Using `ioredis`:
 
 ```ts
-import { BatchFlight } from 'flight-shield';
+import Redis from "ioredis";
+import { StampedeShield, type CacheAdapter, type ShieldEnvelope } from "flight-shield";
 
-const users = new BatchFlight<number, User>(
-  async (ids, signal) => {
-    // ids = [1, 2, 5] — deduplicated, never contains duplicates
-    return db.query('SELECT * FROM users WHERE id = ANY($1)', [ids], { signal });
-    // Return an Array (same order as ids) or a Map<id, User>
-  },
-  { maxBatchSize: 50, maxWindowMs: 10 },
-);
+const redis = new Redis();
 
-// Separate handler calls → merged into ONE upstream query
-const [alice, bob] = await Promise.all([users.load(1), users.load(2)]);
+class IORedisCacheAdapter<T> implements CacheAdapter<T> {
+  async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
+    const raw = await redis.get(key);
+    return raw ? (JSON.parse(raw) as ShieldEnvelope<T>) : undefined;
+  }
 
-// loadMany — per-item errors don't fail the whole batch
-const results = await users.loadMany([1, 2, 3]);
-// → [User, Error, User]  ← only key 2 failed; keys 1 and 3 resolved
+  async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
+    if (pxMs <= 0) return;
+    await redis.set(key, JSON.stringify(envelope), "PX", Math.ceil(pxMs));
+  }
+
+  async delete(key: string): Promise<void> {
+    await redis.del(key);
+  }
+}
+
+export const shield = new StampedeShield(new IORedisCacheAdapter());
 ```
 
----
+</details>
 
-## serializeKey
+<details>
+<summary>BatchFlight — adaptive micro-batching and response contracts</summary>
 
-Turns any JavaScript value into a stable, deterministic string. Used internally by `SingleFlight` and `BatchFlight`. Available for external use.
+Accumulates individual `.load(key)` calls over a sliding window (`maxWindowMs`) up to `maxBatchSize` unique keys and invokes `batchFn(keys, signal)` once per batch.
+
+### Signatures
 
 ```ts
-import { serializeKey } from 'flight-shield';
+interface BatchOptions<K> {
+  maxBatchSize?: number; // default: 50 (positive safe integer)
+  maxWindowMs?: number;  // default: 10 (finite >= 0)
+  keySerializer?: (key: K) => string; // default: serializeKey
+  timeoutMs?: number;    // default: undefined (finite >= 0)
+}
 
-// Object key order is irrelevant
+class BatchFlight<K, V> {
+  constructor(
+    batchFn: (
+      keys: readonly K[],
+      signal: AbortSignal,
+    ) => Promise<ReadonlyArray<V | Error> | ReadonlyMap<K, V | Error>>,
+    options?: BatchOptions<K>,
+  );
+
+  load(key: K): Promise<V>;
+  loadMany(keys: readonly K[]): Promise<Array<V | Error>>;
+}
+```
+
+### Behavioral invariants
+
+1. **In-window deduplication**: Concurrent calls to `load(k)` (or `loadMany([k, k])`) resolving to the same serialized key coalesce onto one pending entry. `batchFn` receives unique `keys` only.
+2. **Array response length check**: When `batchFn` returns an Array, `response.length` must equal `keys.length` (the deduplicated slice passed to `batchFn`). Mismatches reject all callers in that batch with an explicit length-mismatch `Error` to prevent off-by-one cross-key leaks (for example SQL `WHERE id IN (...)` returning fewer rows than requested keys).
+3. **Map response matching**: When `batchFn` returns a `Map` (or `ReadonlyMap`), keys are indexed through `keySerializer` (default `serializeKey`), so equivalent object keys still match across serialization boundaries. Missing keys reject or return per-item `Error`s rather than throwing across sibling keys.
+4. **Per-item errors**: Values in `Array` or `Map` that are `instanceof Error` reject only that key in `.load()`, and resolve as `Error` instances at the corresponding index in `.loadMany()`.
+5. **Empty input**: `loadMany([])` resolves immediately to `[]` without starting a flush timer or calling `batchFn`.
+6. **Batch timer**: Flush timers call `.unref()` so idle batches do not hold the Node.js event loop open.
+
+</details>
+
+<details>
+<summary>serializeKey — deterministic type-tagged key serialization</summary>
+
+Converts arbitrary JavaScript values into canonical, type-tagged strings safe for `Map` keys and cache identifiers.
+
+```ts
+import { serializeKey } from "flight-shield";
+
 serializeKey({ b: 2, a: 1 }) === serializeKey({ a: 1, b: 2 }); // true
-
-// Set/Map iteration order is irrelevant
-serializeKey(new Set(['b', 'a'])) === serializeKey(new Set(['a', 'b'])); // true
+serializeKey(new Set(["b", "a"])) === serializeKey(new Set(["a", "b"])); // true
+serializeKey(new Set([1, "1"])); // distinct: number:1 vs string:"1"
 ```
 
-Handles: `BigInt`, `Date`, `RegExp`, `Set`, `Map`, circular references, `NaN`, `Infinity`, `-Infinity`, `-0`, `null`, `undefined`, `Symbol`.
+### Type tagging rules
 
----
+| Input | Output format | Notes |
+|---|---|---|
+| `null` / `undefined` | `null` / `undefined` | Distinct tags |
+| `string` / `boolean` | `string:"..."` / `boolean:true` | Prevents `"1"` vs `1` collision |
+| `number` | `number:NaN`, `number:-0`, `number:Infinity`, `number:-Infinity`, `number:42` | Special IEEE-754 values distinguished |
+| `bigint` | `bigint:123n` | Safe without `JSON.stringify` crash |
+| `symbol` | `symbol:global:"k"` or `symbol:Symbol(...)` | Global registry symbols distinguished |
+| `Date` | `date:"2026-..."` or `date:Invalid Date` | Distinguishes timestamps vs plain `{}` |
+| `RegExp` | `regexp:"src"/"flags"` | Source and flags preserved |
+| `Array` | `array:[...]` | Sparse slots encoded as `hole` |
+| `Set` / `Map` | Sorted canonical entries | Order-independent serialization |
+| Plain & class objects | Sorted enumerable keys | Unreadable getters encoded as `unreadable` |
+| Circular references | `ref:N` | Tracked per serialization via `WeakMap` |
 
-## Benchmark
+</details>
 
-Measured on Node.js v22.17.0, AMD Ryzen 5 5600H, 200 concurrent callers, 10 ms simulated I/O:
+<details>
+<summary>Agent integration, primitive selection, and error matrix</summary>
 
-| Scenario | Upstream DB calls | Heap Δ | Burst latency |
-|---|---:|---:|---:|
-| Without coalescing | 200 | +232.82 KiB | 26.06 ms |
-| **With SingleFlight** | **1** | **+151.70 KiB (−35%)** | **12.68 ms (−51%)** |
+Machine-readable specifications ship inside the published package at [`AGENTS.md`](./AGENTS.md) and [`llms.txt`](./llms.txt).
 
-During a full sustained-load run: **9,000 upstream calls** without coalescing vs **45 with SingleFlight** — a **99.5% reduction**.
+### Selecting the right primitive
 
-`serializeKey` throughput (nested object + BigInt + Map): **7.97 µs / 125,465 ops/s**.
+| Workload | Primitive | Reason |
+|---|---|---|
+| Multiple concurrent callers invoke the exact same read operation with the same key | `SingleFlight` | Collapses *N* concurrent calls to 1 with optional `clone` and `AbortSignal`. |
+| Read-heavy resource with acceptable staleness window | `StampedeShield` | Instant cached hits, single background SWR refresh, XFetch early expiry, `shouldCache`, `softPurge`, and `waitUntil`. |
+| Many distinct IDs loaded independently within one tick/window (e.g. GraphQL N+1) | `BatchFlight` | Groups uncoordinated `.load(id)` calls into one `batchFn(ids)` round-trip. |
 
-Reproduce: `npm run bench`
+### Constraints and non-goals
 
----
+- **Process-local only**: `SingleFlight`, `MemoryCacheAdapter`, and `BatchFlight` coordinate work within a single Node.js process. For multi-pod coordination, back `StampedeShield` with a shared `CacheAdapter` (e.g. Redis) and keep `BatchFlight` scoped per request or per worker.
+- **Do not coalesce writes**: Mutations (`INSERT`, `UPDATE`, `DELETE`) carry distinct caller intent and must not share a flight.
+- **Use `softPurge()` after writes**: Prefer `shield.softPurge(key)` over `cache.delete(key)` when `staleTtlMs > 0` so invalidation does not induce a cold read stampede.
 
-## API Reference
+### Error matrix
 
-### SingleFlight
+| Failure source | `SingleFlight` | `StampedeShield` | `BatchFlight` |
+|---|---|---|---|
+| Upstream loader rejects | Waiters for that flight reject; key evicted for fresh retry | Cold foreground load rejects; background SWR failure serves stale and calls `onBackgroundError` | All keys in that batch reject |
+| `timeoutMs` expires | `AbortSignal` aborts; waiters reject | Loader `AbortSignal` aborts; cold load rejects | Batch `AbortSignal` aborts; batch rejects |
+| Item-level `Error` in batch result | — | — | Only that key rejects in `load()`; returned inline in `loadMany()` |
+| Missing key in `Map` batch result | — | — | Treated as per-item `Error` |
+| Length mismatch in `Array` batch result | — | — | Entire batch rejects with length-mismatch `Error` |
+| Uncloneable value with `clone: true` | Falls back `structuredClone` -> JSON -> original ref | Same fallback | — |
 
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `singleFlight.do(key, fn, opts?)` | `Promise<T>` | Deduplicate by key |
-| `singleFlight.doWithMeta(key, fn, opts?)` | `Promise<FlightResult<T>>` | Returns value + `shared`, `coalescedCount` |
-| `singleFlight.wrap(fn, opts?)` | `typeof fn` | Auto-keyed wrapper |
-| `singleFlight.forget(key)` | `void` | Evict key; existing callers finish |
-| `singleFlight.abort(key)` | `void` | Hard-cancel; all waiters reject |
+</details>
 
-**Options** (`FlightOptions<T>`):
+<details>
+<summary>Benchmarks, tests, and package verification</summary>
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `timeoutMs` | `number` | — | Abort after this many ms |
-| `clone` | `boolean \| (val: T) => T` | `false` | Deep-copy the result per caller |
-| `maxFlightWindowMs` | `number` | — | Max time a flight may be coalesced |
+Measured with [mitata](https://github.com/evanwashere/mitata) (`node --expose-gc benchmarks/coalesce.bench.mjs`) on Node.js v26.13.1 (x64-win32), AMD Ryzen 5 5600H, 200 concurrent callers, 10 ms simulated upstream I/O:
 
----
+| Measurement | Without coalescing | With `SingleFlight` | Delta |
+|---|---:|---:|---|
+| Single 200-caller burst upstream calls | 200 | 1 | 200x fewer upstream calls |
+| Single 200-caller burst heap delta | +231.61 KiB | +158.84 KiB | -31.4% heap allocation |
+| Mitata full run upstream executions | 9,000 | 44 | -99.5% total upstream calls |
+| Mitata p99 allocation range (per iter) | 244.94 KiB | 139.53 KiB | -43.0% p99 memory |
+| `serializeKey` (nested object + BigInt + Map) | — | 14.63 µs/iter | 68,337 ops/s |
 
-### StampedeShield
+Note on burst wall-clock time: coalesced callers share a single I/O round-trip (10 ms) plus microtask fan-out, yielding ~16 ms average iteration time in mitata (`16.23 ms` baseline vs `16.54 ms` coalesced under unbounded in-memory concurrency). Real database pools amplify throughput savings because baseline calls queue on finite connection limits.
 
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `new StampedeShield(cache?, sf?)` | — | `cache` defaults to `MemoryCacheAdapter(1000)` |
-| `shield.getOrSet(key, loader, opts?)` | `Promise<T>` | Cached, coalesced, stale-aware fetch |
-| `shield.softPurge(key)` | `Promise<void>` | Stampede-safe invalidation |
-
-**Options** (`ShieldOptions<T>`):
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `ttlMs` | `number \| (val: T) => number` | `60_000` | Fresh window. Function form enables value-based TTL |
-| `staleTtlMs` | `number` | `0` | Stale-serving window on top of `ttlMs` |
-| `beta` | `number` | `1` | XFetch aggressiveness. `0` disables early refresh |
-| `shouldCache` | `(val: T) => boolean` | — | Return `false` to skip caching this value |
-| `waitUntil` | `(p: Promise<unknown>) => void` | — | Serverless keepalive hook |
-| `clone` | `boolean \| (val: T) => T` | `false` | Deep-copy the result per caller |
-| `timeoutMs` | `number` | — | Abort the loader after this many ms |
-| `onBackgroundError` | `(err, key) => void` | — | Called when a background refresh fails |
-
----
-
-### BatchFlight
-
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `new BatchFlight(batchFn, opts?)` | — | Create a batch coordinator |
-| `batch.load(key)` | `Promise<V>` | Queue one key |
-| `batch.loadMany(keys)` | `Promise<Array<V \| Error>>` | Queue many; per-item errors |
-
-**Options** (`BatchOptions`):
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `maxBatchSize` | `number` | `50` | Flush immediately when this many keys are queued |
-| `maxWindowMs` | `number` | `10` | Max ms to wait before flushing |
-| `keySerializer` | `(key: K) => string` | `serializeKey` | Custom key → string function |
-| `timeoutMs` | `number` | — | Abort the batch after this many ms |
-
----
-
-## Error Behavior
-
-| Scenario | Outcome |
-|----------|---------|
-| Loader throws | All waiting callers for that key receive the error |
-| `timeoutMs` exceeded | `AbortSignal` fires; all waiters reject |
-| Background SWR refresh fails | Stale value continues to be served; `onBackgroundError` is called |
-| `batchFn` throws | All keys in that batch reject |
-| Single item missing from `batchFn` result | Only that key rejects; rest resolve normally |
-| `softPurge` on missing/expired key | No-op; resolves normally |
-
----
-
-## FAQ
-
-**Is flight-shield distributed?**
-No. It is process-local. For multi-pod Kubernetes deployments, pair it with a shared Redis cache (via `CacheAdapter`) and a distributed lock for write operations.
-
-**Can I coalesce write operations?**
-No. `INSERT`, `UPDATE`, and `DELETE` have per-caller semantics. Only coalesce reads where all callers expect the same result.
-
-**Does it work in Cloudflare Workers / edge runtimes?**
-Yes, with `waitUntil`. Without it, background refreshes are killed when the response is sent.
-
-**What happens if `batchFn` returns fewer items than keys?**
-The entire batch rejects with a descriptive `TypeError`. Implement `batchFn` to always return one result per key (array in the same order, or a `Map` keyed by the input keys).
-
-**What does `clone: true` do when the value is not cloneable?**
-`structuredClone` is tried first. On `DataCloneError` (functions, Symbols, Proxies), it falls back to `JSON.parse(JSON.stringify(value))`. If that also fails, the original reference is returned unchanged.
-
----
-
-## Development
+### Local development commands
 
 ```sh
 npm install
-npm run build   # ESM + CJS + TypeScript declarations
-npm test        # 63 regression tests
-npm run bench   # coalescing benchmarks
+npm test              # 63 regression tests via vitest
+npm run build         # ESM + CJS + .d.ts / .d.cts via tsup
+npm run check:exports # publint validation
+npm run check:types   # publint + @arethetypeswrong/cli tarball check
+npm run bench         # build + mitata coalescing benchmark
 ```
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution guidelines.
+</details>
 
----
+## License
 
-MIT © Mayank
+[MIT](./LICENSE) — see [CHANGELOG](./CHANGELOG.md), [Contributing](./CONTRIBUTING.md), [Code of Conduct](./CODE_OF_CONDUCT.md), and [Security](./SECURITY.md).

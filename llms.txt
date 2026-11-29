@@ -1,79 +1,120 @@
 # flight-shield
 
-> Zero-dependency Node.js / TypeScript library for request coalescing, cache-stampede prevention, and adaptive micro-batching.
+> Zero-dependency Node.js / TypeScript toolkit for concurrent request coalescing (`SingleFlight`), stampede-proof SWR caching (`StampedeShield`), adaptive micro-batching (`BatchFlight`), and deterministic key serialization (`serializeKey`). Node >= 20, ESM + CJS.
 
-## What it does
+## Exports
 
-flight-shield solves three related production problems:
+```ts
+import {
+  SingleFlight,
+  defaultSingleFlight,
+  singleFlight,
+  StampedeShield,
+  MemoryCacheAdapter,
+  BatchFlight,
+  serializeKey,
+  flightShield,
+} from "flight-shield";
 
-1. **SingleFlight** — When N concurrent callers request the same key, only one upstream call is made. All N callers share the resolved value. Prevents thundering-herd on cold cache or slow upstream.
-
-2. **StampedeShield** — SWR (stale-while-revalidate) cache layer with XFetch probabilistic early-expiry. Serves stale data instantly while exactly one background refresh runs. Supports `waitUntil` for serverless runtimes (Vercel, Cloudflare Workers, Next.js App Router), `shouldCache` predicate, dynamic `ttlMs`, and `softPurge` for stampede-safe invalidation.
-
-3. **BatchFlight** — Collects individual `.load(key)` calls within a configurable time window and fires one batched upstream call. Deduplicates keys, isolates per-item errors, supports both Array and Map responses.
-
-## Install
-
+import type {
+  FlightOptions,
+  FlightResult,
+  ShieldEnvelope,
+  CacheAdapter,
+  ShieldOptions,
+  BatchOptions,
+} from "flight-shield";
 ```
-npm install flight-shield
-```
 
-## Quick usage
+## Quick API Reference
 
-```typescript
-import { singleFlight, StampedeShield, MemoryCacheAdapter, BatchFlight } from 'flight-shield';
+### 1. SingleFlight (`singleFlight` / `defaultSingleFlight` / `new SingleFlight()`)
 
-// 1. SingleFlight — deduplicate concurrent calls
-const user = await singleFlight.do(`user:${id}`, (signal) => db.getUser(id, signal));
+- `inFlightCount: number` — active in-flight key count.
+- `do<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<T>`
+- `doWithMeta<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<FlightResult<T>>` (`{ value, shared, coalescedCount }`)
+- `wrap<Args extends unknown[], T>(fn: (...args: Args) => Promise<T>, options?: FlightOptions<T> & { keyFn?: (...args: Args) => string }): (...args: Args) => Promise<T>` (preserves `this`, passes original `args` to `fn`, auto-keys via `serializeKey({ __len: args.length, __args: args })` when `keyFn` omitted)
+- `forget(key: string): boolean` — removes `key` from map without aborting running waiters.
+- `abort(key: string): boolean` — removes `key` and aborts its `AbortController` (rejects waiters).
+- `FlightOptions<T>`: `{ timeoutMs?: number; clone?: boolean | ((val: T) => T); maxFlightWindowMs?: number }`.
 
-// 2. StampedeShield — SWR cache with stampede protection
-const shield = new StampedeShield(new MemoryCacheAdapter());
+### 2. StampedeShield (`new StampedeShield<T>(cache?, singleFlightInstance?)`)
+
+- `getOrSet(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<T>`
+- `softPurge(key: string): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed).
+- `ShieldOptions<T>` extends `FlightOptions<T>`:
+  - `ttlMs?: number | ((value: T) => number)` (default `60_000`; dynamic returning `0` skips caching; `< 0` throws `RangeError`)
+  - `staleTtlMs?: number` (default `0`)
+  - `beta?: number` (default `1`, XFetch early expiry; `0` disables)
+  - `shouldCache?: (value: T) => boolean` (if `false`, returns value without caching)
+  - `waitUntil?: (promise: Promise<unknown>) => void` (keeps SWR background refresh alive on Vercel / Cloudflare Workers / Next.js)
+  - `onBackgroundError?: (error: unknown, key: string) => void | Promise<void>`
+- `CacheAdapter<T>`: `{ get(key), set(key, envelope, pxMs), delete(key) }`. Use `pxMs` (`ttlMs + staleTtlMs`), not `envelope.expiry`, as the store TTL.
+- `MemoryCacheAdapter<T>`: bounded LRU (`maxEntries = 1000`), lazy expiry on `.get()` and `.size`.
+
+### 3. BatchFlight (`new BatchFlight<K, V>(batchFn, options?)`)
+
+- `batchFn: (keys: readonly K[], signal: AbortSignal) => Promise<ReadonlyArray<V | Error> | ReadonlyMap<K, V | Error>>`
+- `load(key: K): Promise<V>`
+- `loadMany(keys: readonly K[]): Promise<Array<V | Error>>` (empty `[]` short-circuits to `[]` without timer or `batchFn` call)
+- `BatchOptions<K>`: `{ maxBatchSize?: number; maxWindowMs?: number; keySerializer?: (key: K) => string; timeoutMs?: number }` (defaults `50`, `10`, `serializeKey`).
+- Invariant: `Array` returns must match `keys.length` (else whole batch rejects). `Map` keys are matched via `keySerializer`. Missing `Map` keys reject only that item (`load()` rejects; `loadMany()` yields `Error`).
+
+### 4. serializeKey (`serializeKey(input: unknown): string`)
+
+Deterministic, type-tagged serialization handling `BigInt`, circular refs (`WeakMap` -> `ref:N`), `Date` (including Invalid Date), `RegExp`, `NaN`, `-0`, `Infinity`, `-Infinity`, `null`, `undefined`, `Symbol`, sorted `Set` and `Map`, sparse arrays (`hole`), and unreadable getters (`unreadable`).
+
+## Canonical Snippets
+
+```ts
+import {
+  singleFlight,
+  StampedeShield,
+  MemoryCacheAdapter,
+  BatchFlight,
+  serializeKey,
+} from "flight-shield";
+
+// 1. SingleFlight
+const user = await singleFlight.do(
+  `user:${id}`,
+  (signal) => db.getUser(id, signal),
+  { timeoutMs: 2_000, clone: true },
+);
+
+// 2. StampedeShield with dynamic TTL, shouldCache, waitUntil, and softPurge
+const shield = new StampedeShield<Product | null>(new MemoryCacheAdapter(10_000));
 const product = await shield.getOrSet(
   `product:${id}`,
   (signal) => db.getProduct(id, signal),
   {
-    ttlMs: 30_000,
+    ttlMs: (val) => (val === null ? 5_000 : 30_000),
     staleTtlMs: 120_000,
-    shouldCache: (val) => val !== null,          // skip caching null/miss results
-    ttlMs: (val) => val === null ? 5_000 : 30_000, // dynamic TTL based on value
-    waitUntil: ctx.waitUntil.bind(ctx),          // Cloudflare Workers / Next.js
-  }
+    shouldCache: (val) => val !== null,
+    waitUntil: ctx.waitUntil.bind(ctx),
+    onBackgroundError: (err, key) => console.error(key, err),
+  },
 );
+await shield.softPurge(`product:${id}`);
 
-// Stampede-safe invalidation after a mutation
-await db.updateProduct(id, data);
-await shield.softPurge(`product:${id}`);        // serves stale, refreshes once in background
-
-// 3. BatchFlight — coalesce individual loads into one batch call
+// 3. BatchFlight
 const users = new BatchFlight<number, User>(
-  async (ids, signal) => db.getUsers(ids, signal),
-  { maxBatchSize: 50, maxWindowMs: 10 }
+  (ids, signal) => db.getUsers(ids, signal),
+  { maxBatchSize: 50, maxWindowMs: 10 },
 );
-const user = await users.load(userId);
+const many = await users.loadMany([1, 2, 3]);
 ```
 
-## Key properties
+## Non-goals & Guardrails
 
-- Zero runtime dependencies
-- Full TypeScript, ESM + CJS with 100% type parity
-- Node.js >= 20
-- 63 regression tests covering race conditions, NaN traps, ABA races, timer leaks
-- MIT license
-
-## When to use
-
-- Use `singleFlight.do()` when you have an async function called concurrently with the same arguments and each call hitting the upstream is wasteful.
-- Use `StampedeShield` when you have a cache and want SWR semantics — serve stale, refresh once, never block.
-- Use `BatchFlight` when you have N+1 query patterns (e.g. GraphQL resolvers, REST handler calling a row lookup per item in a list).
-
-## When NOT to use
-
-- Write operations (INSERT, UPDATE, DELETE) — do not coalesce writes.
-- Distributed multi-pod environments without shared state — flight-shield is process-local. Pair with Redis for cross-pod coalescing.
-- Operations with per-caller side-effects (e.g. view-count increments).
+- Do NOT coalesce write mutations (`INSERT`, `UPDATE`, `DELETE`).
+- Do NOT use `cache.delete()` after updates when `staleTtlMs > 0`; call `shield.softPurge(key)`.
+- Process-local coordination only; pair `StampedeShield` with a shared Redis `CacheAdapter` across instances.
+- Always pass `pxMs` (not `envelope.expiry`) to external TTL commands (`PX`).
 
 ## Links
 
-- GitHub: https://github.com/mayankcodes-dev/flight-shield
+- Repo: https://github.com/mayankcodes-dev/flight-shield
 - npm: https://www.npmjs.com/package/flight-shield
-- Changelog: https://github.com/mayankcodes-dev/flight-shield/releases
+- Agent guide: AGENTS.md
+- Changelog: CHANGELOG.md

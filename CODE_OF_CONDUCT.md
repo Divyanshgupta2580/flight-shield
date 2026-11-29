@@ -25,8 +25,8 @@ orientation.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported by opening a [GitHub issue](https://github.com/mayankcodes-dev/flight-shield/issues)
-or contacting the maintainer directly via GitHub.
+reported privately by contacting the maintainer directly via GitHub (do not
+disclose private details in public issues).
 
 All complaints will be reviewed and investigated and will result in a response
 deemed necessary and appropriate to the circumstances.

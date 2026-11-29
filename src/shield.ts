@@ -156,6 +156,9 @@ function cloneValue<T>(value: T, clone: ShieldOptions<T>['clone']): T {
   return value;
 }
 
+/**
+ * Bounded in-memory LRU cache implementing `CacheAdapter<T>`.
+ */
 export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   readonly maxEntries: number;
   private readonly entries = new Map<string, MemoryEntry<T>>();
@@ -238,6 +241,10 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
 
 type ShieldLoader<T> = (signal: AbortSignal) => Promise<T>;
 
+/**
+ * Stale-while-revalidate cache layer with XFetch probabilistic early-expiry
+ * and in-flight single-flight deduplication.
+ */
 export class StampedeShield<T> {
   readonly cache: CacheAdapter<T>;
   readonly singleFlight: SingleFlight;
@@ -251,6 +258,11 @@ export class StampedeShield<T> {
     this.singleFlight = singleFlightInstance;
   }
 
+  /**
+   * Returns cached data (fresh or stale) when available, triggering at most
+   * one coalesced background refresh when XFetch fires or the entry is stale,
+   * or coalesces a cold/expired foreground load through `SingleFlight`.
+   */
   async getOrSet(
     key: string,
     loader: ShieldLoader<T>,

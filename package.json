@@ -1,6 +1,6 @@
 {
   "name": "flight-shield",
-  "version": "3.4.0",
+  "version": "3.4.1",
   "description": "Zero-dependency toolkit to prevent thundering herds, cache stampedes, and redundant API calls — SingleFlight, StampedeShield, and BatchFlight for Node.js.",
   "keywords": [
     "singleflight",
@@ -60,6 +60,7 @@
   },
   "files": [
     "dist",
+    "assets/logo.svg",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",

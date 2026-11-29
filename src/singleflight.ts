@@ -1,14 +1,26 @@
 import { serializeKey } from './serializer.js';
 
+/**
+ * Configuration options for a `SingleFlight` execution.
+ */
 export interface FlightOptions<T> {
+  /** Maximum duration in milliseconds before aborting the flight via `AbortSignal` and rejecting waiters. */
   timeoutMs?: number;
+  /** Clone resolved values per caller (`true` uses `structuredClone` with JSON/identity fallback; or supply a custom cloner). */
   clone?: boolean | ((val: T) => T);
+  /** Maximum coalesce window in milliseconds before evicting the key so new callers start a fresh flight. */
   maxFlightWindowMs?: number;
 }
 
+/**
+ * Result returned by `SingleFlight.doWithMeta()`.
+ */
 export interface FlightResult<T> {
+  /** Resolved payload (cloned per caller when `clone` is enabled). */
   value: T;
+  /** `true` when multiple callers shared this flight execution. */
   shared: boolean;
+  /** Total number of callers coalesced onto this flight. */
   coalescedCount: number;
 }
 
@@ -60,13 +72,19 @@ function cloneValue<T>(value: T, clone: FlightOptions<T>['clone']): T {
   return value;
 }
 
+/**
+ * Deduplicates concurrent async operations keyed by string so N identical
+ * callers share a single upstream execution.
+ */
 export class SingleFlight {
   private readonly inflight = new Map<string, FlightEntry<unknown>>();
 
+  /** Number of active keys currently in flight. */
   get inFlightCount(): number {
     return this.inflight.size;
   }
 
+  /** Executes `fn` once per active `key` and returns value plus coalescing metadata. */
   doWithMeta<T>(
     key: string,
     fn: (signal: AbortSignal) => Promise<T>,
@@ -102,6 +120,7 @@ export class SingleFlight {
     return this.resultFor(entry, options);
   }
 
+  /** Executes `fn` once per active `key` and shares the resolved value or error across concurrent callers. */
   do<T>(
     key: string,
     fn: (signal: AbortSignal) => Promise<T>,
@@ -310,5 +329,7 @@ function getDefaultSingleFlight(): SingleFlight {
   return instance;
 }
 
+/** Process-wide default `SingleFlight` singleton stored on `globalThis`. */
 export const defaultSingleFlight = getDefaultSingleFlight();
+/** Alias for `defaultSingleFlight`. */
 export const singleFlight = defaultSingleFlight;

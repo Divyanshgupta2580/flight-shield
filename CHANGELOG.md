@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.4.1] — 2026-11-29
+
+### Documentation & Tooling
+
+- Reorganized `README.md` into an understated Helmet-style layout with inline heading logo, concise `Quick start` and `Configuration` sections, and collapsible `<details>` reference carets.
+- Added JSDoc documentation across exported types, classes, and methods (`SingleFlight`, `StampedeShield`, `MemoryCacheAdapter`, `BatchFlight`, `FlightOptions`, `FlightResult`, `BatchOptions`) so generated `.d.ts` / `.d.cts` files surface full IDE and coding-agent contracts.
+- Fixed duplicate `ttlMs` property in `llms.txt` and expanded full exported TypeScript contracts and guardrails.
+- Added GitHub community/governance files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`) and included `assets/logo.svg` in the published npm tarball (`files`).
+- Updated benchmark documentation with measured `node --expose-gc` mitata results (`9,000` -> `44` upstream calls, `-31.4%` burst heap allocation).
+
+---
+
 ## [3.4.0] — 2026-11-25
 
 ### Added
@@ -169,6 +181,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+[3.4.1]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.0...v3.4.1
 [3.4.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.1.0...v3.2.0

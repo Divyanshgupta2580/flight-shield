@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 3.x     | ✅ Current |
-| < 3.0   | ❌ No longer supported |
+| 3.x     | Supported |
+| < 3.0   | Unsupported |
 
 ## Reporting a Vulnerability
 

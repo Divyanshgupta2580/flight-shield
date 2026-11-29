@@ -1,9 +1,16 @@
 import { serializeKey } from './serializer.js';
 
+/**
+ * Configuration options for `BatchFlight`.
+ */
 export interface BatchOptions<K> {
+  /** Flush immediately once this many unique keys are queued. @default 50 */
   maxBatchSize?: number;
+  /** Maximum milliseconds to accumulate keys before flushing. @default 10 */
   maxWindowMs?: number;
+  /** Deterministic key serializer used to deduplicate keys and match `Map` responses. @default serializeKey */
   keySerializer?: (key: K) => string;
+  /** Maximum duration in milliseconds before aborting `batchFn` via `AbortSignal`. */
   timeoutMs?: number;
 }
 
@@ -60,6 +67,13 @@ function isReadonlyMap<K, V>(value: unknown): value is ReadonlyMap<K, V> {
   return typeof candidate.entries === 'function' && typeof candidate.has === 'function';
 }
 
+/**
+ * Coalesces individual `.load()` calls made within a time/size window into a
+ * single deduplicated `batchFn` invocation.
+ *
+ * `batchFn` must return either an Array aligned one-for-one with `keys`
+ * (mismatch rejects the whole batch) or a `Map<K, V | Error>`.
+ */
 export class BatchFlight<K, V> {
   private readonly batchFn: BatchLoader<K, V>;
   private readonly maxBatchSize: number;
@@ -81,6 +95,7 @@ export class BatchFlight<K, V> {
     validateNonNegativeDuration('timeoutMs', this.timeoutMs);
   }
 
+  /** Queues `key` for the next batch flush and resolves with its individual value. */
   load(key: K): Promise<V> {
     try {
       const entry = this.enqueue(key);
@@ -95,6 +110,7 @@ export class BatchFlight<K, V> {
     }
   }
 
+  /** Queues multiple keys, short-circuiting `[]`, and preserves per-item `Error` entries instead of failing the batch. */
   async loadMany(keys: readonly K[]): Promise<Array<V | Error>> {
     // Bug 3.3 fix: Short-circuit empty input — no timer, no batchFn invocation.
     if (keys.length === 0) {

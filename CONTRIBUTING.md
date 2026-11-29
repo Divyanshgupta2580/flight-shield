@@ -35,11 +35,12 @@ npm test
 npm test                # vitest — 63 regression tests
 npm run build           # tsup — ESM + CJS + DTS
 npm run check:exports   # publint export correctness
+npm run check:types     # publint + @arethetypeswrong/cli tarball check
 npm run bench           # mitata benchmarks
 ```
 
 All checks must pass before a PR is merged. The `prepublishOnly` script runs
-all three automatically on `npm publish`.
+`build`, `test`, and `check:exports` automatically on `npm publish`.
 
 ## Commit style
 
