@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Documentation & Tooling
 
-- Reorganized `README.md` into an understated Helmet-style layout with inline heading logo, concise `Quick start` and `Configuration` sections, and collapsible `<details>` carets under `Reference`.
+- Reorganized `README.md` into an understated Helmet-style layout with inline heading logo, concise `Quick start` and `Configuration` sections, and expanded `<details>` carets under `Reference` (including lifecycle/SWR state tables, framework recipes, XFetch tuning, and FAQ).
 - Updated `SECURITY.md` with version support tiers, coordinated advisory disclosure timeline, and key-isolation / `clone` security boundaries.
 - Added JSDoc documentation across exported types, classes, and methods (`SingleFlight`, `StampedeShield`, `MemoryCacheAdapter`, `BatchFlight`, `FlightOptions`, `FlightResult`, `BatchOptions`) so generated `.d.ts` / `.d.cts` files surface full IDE and coding-agent contracts.
 - Fixed duplicate `ttlMs` property in `llms.txt` and expanded full exported TypeScript contracts and guardrails.
