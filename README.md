@@ -38,7 +38,7 @@ const userBatch = new BatchFlight<number, User>(
 const alice = await userBatch.load(1);
 ```
 
-See the reference sections below for full API documentation, adapters, error contracts, and agent integration notes.
+See the collapsible [Reference](#reference) sections below for full API signatures, Redis adapters, serialization rules, error contracts, and agent integration notes.
 
 ## Configuration
 
@@ -76,7 +76,7 @@ const batch = new BatchFlight<string, Record>(
 
 ---
 
-## Documentation
+## Reference
 
 <details>
 <summary>SingleFlight — concurrent call deduplication and lifecycle control</summary>
