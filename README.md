@@ -1,22 +1,6 @@
 # <img src="./assets/logo.svg" alt="" width="32" height="32" align="absmiddle" /> flight-shield
 
-[![npm version](https://img.shields.io/npm/v/flight-shield)](https://www.npmjs.com/package/flight-shield)
-[![npm downloads](https://img.shields.io/npm/dm/flight-shield)](https://www.npmjs.com/package/flight-shield)
-[![CI](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](https://www.npmjs.com/package/flight-shield)
-[![License: MIT](https://img.shields.io/npm/l/flight-shield)](./LICENSE)
-
 `flight-shield` helps protect Node.js services from redundant upstream I/O by coalescing concurrent identical requests, guarding caches against stampedes, and micro-batching sequential reads. It has zero runtime dependencies, targets Node.js 20+, and ships ESM and CJS builds with TypeScript types.
-
-### Why not a 10-line `Map<string, Promise>`?
-
-A quick `Map` works in a demo, then breaks under real traffic:
-- **Shared object mutations:** One caller changing a returned object corrupts it for every concurrent caller (`clone: true` prevents this).
-- **Disconnect & timeout leaks:** Cancelling one HTTP request can kill everyone else's flight — or leave slow work and timers hanging after timeouts (`signal` + `timeoutMs`).
-- **Cache purge races:** Slow queries that started before an update can overwrite fresh writes once they finish (`softPurge()` prevents this).
-- **Redis hiccups & early expiry:** Dropping a Redis packet crashes the route unless cache errors fail open (`onCacheError`), and wrong TTL math drops stale fallbacks (`createRedisAdapter()` handles this).
-
-See [examples/](./examples/README.md) for runnable demos.
 
 ## Quick start
 
@@ -56,7 +40,7 @@ const userBatch = new BatchFlight<number, User>(
 const alice = await userBatch.load(1);
 ```
 
-See the collapsible [Reference](#reference) sections below for full API signatures, Redis adapters, serialization rules, error contracts, and agent integration notes.
+See the collapsible [Reference](#reference) sections and runnable [examples](./examples/README.md) below for full API signatures, Redis adapters, serialization rules, error contracts, and agent integration notes.
 
 ## Configuration
 
@@ -492,6 +476,14 @@ const payload = await singleFlight.do(
 | Read endpoint tolerates brief staleness and needs instant responses during refresh | `StampedeShield` |
 | Loop or GraphQL resolvers trigger dozens of `findById(id)` calls in one tick | `BatchFlight` |
 | Need order-independent canonical string keys from nested objects, `BigInt`, `Set`, `Map` | `serializeKey()` |
+
+### Why not a 10-line `Map<string, Promise>`?
+
+A quick `Map` works in a demo, then breaks under real traffic:
+- **Shared object mutations:** One caller changing a returned object corrupts it for every concurrent caller (`clone: true` prevents this).
+- **Disconnect & timeout leaks:** Cancelling one HTTP request can kill everyone else's flight — or leave slow work and timers hanging after timeouts (`signal` + `timeoutMs`).
+- **Cache purge races:** Slow queries that started before an update can overwrite fresh writes once they finish (`softPurge()` prevents this).
+- **Redis hiccups & early expiry:** Dropping a Redis packet crashes the route unless cache errors fail open (`onCacheError`), and wrong TTL math drops stale fallbacks (`createRedisAdapter()` handles this).
 
 ### How `flight-shield` compares
 
