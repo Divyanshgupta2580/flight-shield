@@ -747,4 +747,129 @@ describe('softPurge', () => {
     // Should have been deleted (remainingPxMs === 0)
     expect(cache.size).toBe(0);
   });
+
+  it('isolates default SingleFlight instances across separate StampedeShield instances', async () => {
+    const userShield = new StampedeShield<{ kind: string }>(new MemoryCacheAdapter());
+    const productShield = new StampedeShield<{ kind: string }>(new MemoryCacheAdapter());
+    let releaseUser!: () => void;
+    const userGate = new Promise<void>((resolve) => {
+      releaseUser = resolve;
+    });
+
+    const userPromise = userShield.getOrSet('42', async () => {
+      await userGate;
+      return { kind: 'user' };
+    });
+
+    const productPromise = productShield.getOrSet('42', async () => ({ kind: 'product' }));
+    await expect(productPromise).resolves.toEqual({ kind: 'product' });
+
+    releaseUser();
+    await expect(userPromise).resolves.toEqual({ kind: 'user' });
+  });
+
+  it('softPurge prevents an in-flight pre-purge loader from writing stale data as fresh', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+    let releaseStale!: (value: string) => void;
+    const staleInFlight = new Promise<string>((resolve) => {
+      releaseStale = resolve;
+    });
+
+    // Seed an initial cached entry so a background refresh is running during softPurge
+    await shield.getOrSet('item:1', async () => 'v0', {
+      ttlMs: 100,
+      staleTtlMs: 5_000,
+    });
+
+    const staleEnvelope = cache.get('item:1')!;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(staleEnvelope.expiry + 1);
+
+    let callNumber = 0;
+    let releaseFresh!: (value: string) => void;
+    const freshInFlight = new Promise<string>((resolve) => {
+      releaseFresh = resolve;
+    });
+
+    const loader = async (): Promise<string> => {
+      callNumber += 1;
+      return callNumber === 1 ? staleInFlight : freshInFlight;
+    };
+
+    // Triggers pre-purge background refresh #1
+    await expect(
+      shield.getOrSet('item:1', loader, { ttlMs: 60_000, staleTtlMs: 5_000 }),
+    ).resolves.toBe('v0');
+    await flushAsyncWork();
+    expect(callNumber).toBe(1);
+
+    // Mutation occurs while refresh #1 is still in flight; softPurge invalidates refresh #1
+    await shield.softPurge('item:1');
+
+    // Next read triggers post-purge background refresh #2 while returning stale immediately
+    await expect(
+      shield.getOrSet('item:1', loader, { ttlMs: 60_000, staleTtlMs: 5_000 }),
+    ).resolves.toBe('v0');
+    await flushAsyncWork();
+    expect(callNumber).toBe(2);
+
+    // Pre-purge refresh #1 finishes with stale 'v1-stale' -> must NOT overwrite fresh state
+    releaseStale('v1-stale');
+    await flushAsyncWork();
+    expect(cache.get('item:1')?.value).toBe('v0');
+    expect(cache.get('item:1')?.expiry).toBe(0);
+
+    // Post-purge refresh #2 finishes with 'v2-fresh' -> must populate cache as fresh
+    releaseFresh('v2-fresh');
+    await flushAsyncWork();
+    expect(cache.get('item:1')?.value).toBe('v2-fresh');
+    expect(cache.get('item:1')?.expiry).toBeGreaterThan(0);
+
+    nowSpy.mockRestore();
+  });
+
+  it('softPurge avoids ABA race on backgroundRefreshes when an older refresh settles late', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+    let releaseFirst!: (value: string) => void;
+    let releaseSecond!: (value: string) => void;
+    const firstPromise = new Promise<string>((resolve) => { releaseFirst = resolve; });
+    const secondPromise = new Promise<string>((resolve) => { releaseSecond = resolve; });
+
+    await shield.getOrSet('aba-key', async () => 'v0', { ttlMs: 100, staleTtlMs: 5_000 });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(cache.get('aba-key')!.expiry + 1);
+
+    let calls = 0;
+    const loader = async (): Promise<string> => {
+      calls += 1;
+      if (calls === 1) return firstPromise;
+      if (calls === 2) return secondPromise;
+      return 'unexpected-third-call';
+    };
+
+    // Start background refresh #1
+    await shield.getOrSet('aba-key', loader, { ttlMs: 60_000, staleTtlMs: 5_000 });
+    await flushAsyncWork();
+
+    // softPurge + read starts background refresh #2
+    await shield.softPurge('aba-key');
+    await shield.getOrSet('aba-key', loader, { ttlMs: 60_000, staleTtlMs: 5_000 });
+    await flushAsyncWork();
+    expect(calls).toBe(2);
+
+    // Refresh #1 finishes while #2 is still pending -> must NOT clear #2's active guard
+    releaseFirst('v1-stale');
+    await flushAsyncWork();
+
+    // Another stale read while #2 is still running must coalesce with #2, not start #3
+    await shield.getOrSet('aba-key', loader, { ttlMs: 60_000, staleTtlMs: 5_000 });
+    await flushAsyncWork();
+    expect(calls).toBe(2);
+
+    releaseSecond('v2-fresh');
+    await flushAsyncWork();
+    expect(cache.get('aba-key')?.value).toBe('v2-fresh');
+
+    nowSpy.mockRestore();
+  });
 });

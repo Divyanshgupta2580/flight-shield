@@ -41,7 +41,8 @@ import type {
 ### 2. StampedeShield (`new StampedeShield<T>(cache?, singleFlightInstance?)`)
 
 - `getOrSet(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<T>`
-- `softPurge(key: string): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed).
+- `softPurge(key: string): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed), and prevents in-flight pre-purge loads from overwriting fresh cache entries.
+- Each `StampedeShield` creates an isolated `SingleFlight` instance by default (pass `singleFlightInstance` explicitly only when sharing across callers).
 - `ShieldOptions<T>` extends `FlightOptions<T>`:
   - `ttlMs?: number | ((value: T) => number)` (default `60_000`; dynamic returning `0` skips caching; `< 0` throws `RangeError`)
   - `staleTtlMs?: number` (default `0`)

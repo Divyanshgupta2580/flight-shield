@@ -32,7 +32,7 @@ npm test
 ## Running checks
 
 ```sh
-npm test                # vitest — 63 regression tests
+npm test                # vitest regression suite
 npm run build           # tsup — ESM + CJS + DTS
 npm run check:exports   # publint export correctness
 npm run check:types     # publint + @arethetypeswrong/cli tarball check

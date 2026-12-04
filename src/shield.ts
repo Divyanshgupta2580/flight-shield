@@ -1,5 +1,6 @@
 import type { FlightOptions } from './singleflight.js';
-import { defaultSingleFlight, SingleFlight } from './singleflight.js';
+import { SingleFlight } from './singleflight.js';
+import { cloneValue, validateNonNegativeDuration } from './utils.js';
 
 /**
  * Envelope stored inside a CacheAdapter.
@@ -124,37 +125,14 @@ interface NormalizedShieldOptions<T> {
   waitUntil?: ShieldOptions<T>['waitUntil'];
 }
 
+interface InflightLoadState {
+  epoch: number;
+  activeCount: number;
+}
+
 const DEFAULT_TTL_MS = 60_000;
 const DEFAULT_STALE_TTL_MS = 0;
 const DEFAULT_BETA = 1;
-
-function validateDuration(name: string, value: number | undefined): void {
-  if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
-    throw new RangeError(`${name} must be a finite, non-negative number`);
-  }
-}
-
-/**
- * Bug 1.2 fix: Safe clone that catches DataCloneError from structuredClone
- * and falls back to JSON round-trip, then identity.
- */
-function cloneValue<T>(value: T, clone: ShieldOptions<T>['clone']): T {
-  if (clone === true) {
-    try {
-      return structuredClone(value);
-    } catch {
-      try {
-        return JSON.parse(JSON.stringify(value)) as T;
-      } catch {
-        return value;
-      }
-    }
-  }
-  if (typeof clone === 'function') {
-    return clone(value);
-  }
-  return value;
-}
 
 /**
  * Bounded in-memory LRU cache implementing `CacheAdapter<T>`.
@@ -199,7 +177,7 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   }
 
   set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): void {
-    validateDuration('pxMs', pxMs);
+    validateNonNegativeDuration('pxMs', pxMs);
 
     if (pxMs === 0) {
       this.entries.delete(key);
@@ -248,11 +226,12 @@ type ShieldLoader<T> = (signal: AbortSignal) => Promise<T>;
 export class StampedeShield<T> {
   readonly cache: CacheAdapter<T>;
   readonly singleFlight: SingleFlight;
-  private readonly backgroundRefreshes = new Set<string>();
+  private readonly backgroundRefreshes = new Map<string, Promise<void>>();
+  private readonly inflightLoadStates = new Map<string, InflightLoadState>();
 
   constructor(
     cache: CacheAdapter<T> = new MemoryCacheAdapter<T>(),
-    singleFlightInstance: SingleFlight = defaultSingleFlight,
+    singleFlightInstance: SingleFlight = new SingleFlight(),
   ) {
     this.cache = cache;
     this.singleFlight = singleFlightInstance;
@@ -274,8 +253,8 @@ export class StampedeShield<T> {
 
     if (envelope !== null && envelope !== undefined) {
       if (now < envelope.expiry) {
-        // Bug 2.2 fix: Clamp Math.random() away from 0 so Math.log() never
-        // returns -Infinity, and clamp deltaMs so 0 * -Infinity never yields NaN.
+        // Clamp Math.random() away from 0 so Math.log() never returns -Infinity,
+        // and clamp deltaMs >= 1 so 0 * -Infinity never evaluates to NaN.
         const safeRandom = Math.max(Number.EPSILON, Math.random());
         const safeDelta  = Math.max(1, envelope.deltaMs);
         const shouldRefresh =
@@ -310,14 +289,14 @@ export class StampedeShield<T> {
 
     // Static ttlMs is validated eagerly; function form is validated lazily in loadAndStore.
     if (typeof ttlMs === 'number') {
-      validateDuration('ttlMs', ttlMs);
+      validateNonNegativeDuration('ttlMs', ttlMs);
     } else if (typeof ttlMs !== 'function') {
       throw new TypeError('ttlMs must be a number or a function returning a number');
     }
 
-    validateDuration('staleTtlMs', staleTtlMs);
-    validateDuration('timeoutMs', options.timeoutMs);
-    validateDuration('maxFlightWindowMs', options.maxFlightWindowMs);
+    validateNonNegativeDuration('staleTtlMs', staleTtlMs);
+    validateNonNegativeDuration('timeoutMs', options.timeoutMs);
+    validateNonNegativeDuration('maxFlightWindowMs', options.maxFlightWindowMs);
 
     if (!Number.isFinite(beta) || beta < 0) {
       throw new RangeError('beta must be a finite, non-negative number');
@@ -353,40 +332,60 @@ export class StampedeShield<T> {
     options: NormalizedShieldOptions<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    const startedAt = performance.now();
-    const value = await loader(signal);
-    // Bug 2.2 fix: Clamp deltaMs to at least 1ms so XFetch never gets
-    // 0 * Math.log(x) = NaN for sub-millisecond loaders.
-    const deltaMs = Math.max(1, performance.now() - startedAt);
-
-    // shouldCache: skip writing to cache if predicate returns false.
-    // The value is still returned to the caller — just not stored.
-    if (options.shouldCache !== undefined && !options.shouldCache(value)) {
-      return value;
+    let loadState = this.inflightLoadStates.get(key);
+    if (loadState === undefined) {
+      loadState = { epoch: 0, activeCount: 0 };
+      this.inflightLoadStates.set(key, loadState);
     }
+    loadState.activeCount += 1;
+    const capturedEpoch = loadState.epoch;
 
-    // Dynamic ttlMs: resolve the function form now that we have the value.
-    const resolvedTtlMs = typeof options.ttlMs === 'function'
-      ? options.ttlMs(value)
-      : options.ttlMs;
+    try {
+      const startedAt = performance.now();
+      const value = await loader(signal);
+      // Clamp deltaMs >= 1ms for XFetch calculations on sub-millisecond loaders.
+      const deltaMs = Math.max(1, performance.now() - startedAt);
 
-    validateDuration('ttlMs (dynamic)', resolvedTtlMs);
+      // If softPurge ran while this load was in flight, avoid writing stale pre-purge
+      // data back into the cache as fresh.
+      if (loadState.epoch !== capturedEpoch) {
+        return value;
+      }
 
-    // If dynamic ttlMs resolves to 0, skip caching (treat as "never cache").
-    if (resolvedTtlMs === 0) {
+      if (options.shouldCache !== undefined && !options.shouldCache(value)) {
+        return value;
+      }
+
+      const resolvedTtlMs = typeof options.ttlMs === 'function'
+        ? options.ttlMs(value)
+        : options.ttlMs;
+
+      validateNonNegativeDuration('ttlMs (dynamic)', resolvedTtlMs);
+
+      if (resolvedTtlMs === 0) {
+        return value;
+      }
+
+      const expiry = Date.now() + resolvedTtlMs;
+      const envelope: ShieldEnvelope<T> = {
+        value,
+        deltaMs,
+        expiry,
+        staleExpiry: expiry + options.staleTtlMs,
+      };
+
+      if (loadState.epoch !== capturedEpoch) {
+        return value;
+      }
+
+      await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
       return value;
+    } finally {
+      loadState.activeCount -= 1;
+      if (loadState.activeCount === 0 && this.inflightLoadStates.get(key) === loadState) {
+        this.inflightLoadStates.delete(key);
+      }
     }
-
-    const expiry = Date.now() + resolvedTtlMs;
-    const envelope: ShieldEnvelope<T> = {
-      value,
-      deltaMs,
-      expiry,
-      staleExpiry: expiry + options.staleTtlMs,
-    };
-
-    await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
-    return value;
   }
 
   /**
@@ -410,17 +409,25 @@ export class StampedeShield<T> {
    * ```
    */
   async softPurge(key: string): Promise<void> {
+    // Invalidate any in-flight load before awaiting cache.get so pre-mutation
+    // results cannot overwrite the cache as fresh, and allow subsequent reads
+    // to start a new post-mutation flight immediately.
+    const loadState = this.inflightLoadStates.get(key);
+    if (loadState !== undefined) {
+      loadState.epoch += 1;
+    }
+    this.backgroundRefreshes.delete(key);
+    this.singleFlight.forget(key);
+
     const envelope = await this.cache.get(key);
     if (envelope === null || envelope === undefined) {
-      return; // Nothing cached — no-op.
+      return;
     }
 
-    // Zero-out the fresh window so the entry is immediately stale,
-    // but keep staleExpiry alive so callers still get a value to serve.
     const purged: ShieldEnvelope<T> = {
       value: envelope.value,
       deltaMs: envelope.deltaMs,
-      expiry: 0,                      // ← marks as stale immediately
+      expiry: 0,
       staleExpiry: envelope.staleExpiry,
     };
 
@@ -442,8 +449,6 @@ export class StampedeShield<T> {
       return;
     }
 
-    this.backgroundRefreshes.add(key);
-
     let refresh: Promise<T>;
     try {
       refresh = this.singleFlight.do(
@@ -452,22 +457,24 @@ export class StampedeShield<T> {
         this.flightOptions(options),
       );
     } catch (error) {
-      this.backgroundRefreshes.delete(key);
       void this.reportBackgroundError(key, error, options.onBackgroundError);
       return;
     }
 
-    const work = refresh
+    let work!: Promise<void>;
+    work = refresh
+      .then(() => undefined)
       .catch((error: unknown) =>
         this.reportBackgroundError(key, error, options.onBackgroundError),
       )
       .finally(() => {
-        this.backgroundRefreshes.delete(key);
+        if (this.backgroundRefreshes.get(key) === work) {
+          this.backgroundRefreshes.delete(key);
+        }
       });
 
-    // waitUntil: hand the promise to the platform (Vercel / Cloudflare Workers /
-    // Next.js App Router) so it stays alive after the HTTP response is sent.
-    // Without this, serverless runtimes kill the in-flight refresh immediately.
+    this.backgroundRefreshes.set(key, work);
+
     if (options.waitUntil !== undefined) {
       options.waitUntil(work);
     }

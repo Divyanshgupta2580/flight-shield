@@ -236,6 +236,59 @@ describe('SingleFlight', () => {
     expect(oneArg).toBe(1);
     expect(callCount).toBe(2);
   });
+
+  it('wrap() turns synchronous keyFn errors into rejected promises', async () => {
+    const singleFlight = new SingleFlight();
+    const fn = singleFlight.wrap(async (id: string) => id, {
+      keyFn: () => {
+        throw new Error('invalid key');
+      },
+    });
+
+    await expect(fn('42')).rejects.toThrow('invalid key');
+    expect(singleFlight.inFlightCount).toBe(0);
+  });
+
+  it('abort() called synchronously before microtask skips invoking fn', async () => {
+    const singleFlight = new SingleFlight();
+    let invoked = false;
+
+    const pending = singleFlight.do('early-abort', async () => {
+      invoked = true;
+      return 'never';
+    });
+
+    expect(singleFlight.abort('early-abort')).toBe(true);
+    await expect(pending).rejects.toThrow('Flight aborted: early-abort');
+    await Promise.resolve();
+    expect(invoked).toBe(false);
+    expect(singleFlight.inFlightCount).toBe(0);
+  });
+
+  it('keeps timeoutMs active after maxFlightWindowMs evicts the key', async () => {
+    const singleFlight = new SingleFlight();
+    let aborted = false;
+
+    const first = singleFlight.do(
+      'window-timeout',
+      (signal) =>
+        new Promise<string>(() => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+          });
+        }),
+      { maxFlightWindowMs: 15, timeoutMs: 50 },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(singleFlight.inFlightCount).toBe(0);
+
+    const second = singleFlight.do('window-timeout', async () => 'fresh-flight');
+    await expect(second).resolves.toBe('fresh-flight');
+
+    await expect(first).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(aborted).toBe(true);
+  });
 });
 
 describe('serializeKey', () => {

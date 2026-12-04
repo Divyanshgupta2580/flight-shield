@@ -159,12 +159,12 @@ interface BatchOptions<K> {
 - Never discard `pxMs` in `CacheAdapter.set(key, envelope, pxMs)`: `pxMs` equals `ttlMs + staleTtlMs`.
 - Ensure `BatchFlight` `batchFn` returning an Array preserves exact 1:1 length with the deduplicated `keys` parameter; otherwise return a `Map<K, V | Error>`.
 - Distinguish `singleFlight.forget(key)` (evicts key, existing waiters settle normally) from `singleFlight.abort(key)` (evicts key and aborts `AbortSignal`).
-- All coordination is process-local; scope `BatchFlight` per-request when context-dependent and back `StampedeShield` with a shared cache (e.g. Redis) across processes.
+- All coordination is process-local; scope `BatchFlight` per-request when context-dependent and back `StampedeShield` with a shared cache (e.g. Redis) across processes. Each `StampedeShield` instance isolates its own `SingleFlight` coordinator by default unless a shared instance is passed explicitly, and `softPurge(key)` invalidates in-flight pre-purge loads so stale results do not overwrite fresh cache entries.
 
 ## Package Metadata
 
 - **Name:** `flight-shield`
-- **Version:** 3.4.1
+- **Version:** 3.4.2
 - **License:** MIT
 - **Node.js:** >= 20.0.0
 - **Dependencies:** 0 runtime dependencies

@@ -1,6 +1,6 @@
 {
   "name": "flight-shield",
-  "version": "3.4.1",
+  "version": "3.4.2",
   "description": "Zero-dependency toolkit to prevent thundering herds, cache stampedes, and redundant API calls — SingleFlight, StampedeShield, and BatchFlight for Node.js.",
   "keywords": [
     "singleflight",
@@ -37,7 +37,10 @@
   "bugs": {
     "url": "https://github.com/mayankcodes-dev/flight-shield/issues"
   },
-  "author": "Mayank",
+  "author": {
+    "name": "Mayank Singh",
+    "url": "https://github.com/mayankcodes-dev"
+  },
   "license": "MIT",
   "type": "module",
   "sideEffects": false,

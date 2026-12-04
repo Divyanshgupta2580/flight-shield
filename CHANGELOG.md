@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.4.2] — 2026-12-04
+
+### Fixed
+
+- **Isolated default `SingleFlight` per `StampedeShield` instance:** Separate `StampedeShield` instances no longer share `defaultSingleFlight` implicitly, preventing cross-domain data collisions when different shields look up identical keys concurrently.
+- **`softPurge(key)` stale-write & background-refresh ABA race:** `softPurge` now bumps an active per-key purge epoch and evicts the active flight (`singleFlight.forget`), preventing slow pre-mutation loaders from writing stale data back as fresh, while tracking background refreshes via promise identity to avoid ABA cleanup races.
+- **`SingleFlight` & `BatchFlight` timeout, abort, and event-loop fixes:** Replaced uncancelled `AbortSignal.timeout()` timers with `.unref()`'d timers cleared cleanly on settlement/abort, skipped invoking `fn` when `SingleFlight` is aborted synchronously before microtask execution, converted synchronous `wrap({ keyFn })` errors into rejected Promises, pre-serialized `BatchFlight.loadMany` keys before enqueueing to prevent partial-batch leaks, and kept `BatchFlight`'s active window timer ref'd while keys are queued so CLI/top-level-await scripts do not exit before flushing.
+- **Public `.d.ts` IntelliSense & helper cleanup:** Extracted shared internal helpers into `src/utils.ts` and replaced internal bug-note prefixes in exported JSDoc blocks with user-facing documentation.
+
+### Repository, Security & Examples
+
+- Added GitHub Actions CI matrix across Node.js 20, 22, and 24 (`.github/workflows/ci.yml`), CodeQL static analysis (`.github/workflows/codeql.yml`), and Dependabot configuration (`.github/dependabot.yml`).
+- Added structured GitHub bug report / feature request issue forms and pull request template (`.github/ISSUE_TEMPLATE/*`, `.github/pull_request_template.md`).
+- Added runnable end-to-end scripts in `examples/` and comparison / "Why not a 10-line Map?" documentation and badges in `README.md`.
+
+### Tests
+
+- Added 9 new regression tests covering cross-`StampedeShield` isolation, `softPurge` stale-write & ABA protection, `SingleFlight` sync-abort/window-timeout/`wrap` errors, and `BatchFlight` `timeoutMs`, `keySerializer` validation, and active-window event-loop retention. Total: **72 tests**.
+
+---
+
 ## [3.4.1] — 2026-11-29
 
 ### Documentation & Tooling
@@ -182,6 +203,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+[3.4.2]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.0...v3.4.1
 [3.4.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.2.0...v3.3.0

@@ -1,4 +1,10 @@
 import { serializeKey } from './serializer.js';
+import {
+  createTimeoutError,
+  raceWithAbort,
+  unrefTimer,
+  validateNonNegativeDuration,
+} from './utils.js';
 
 /**
  * Configuration options for `BatchFlight`.
@@ -37,12 +43,6 @@ class BatchItemError {
 
 const DEFAULT_MAX_BATCH_SIZE = 50;
 const DEFAULT_MAX_WINDOW_MS = 10;
-
-function validateNonNegativeDuration(name: string, value: number | undefined): void {
-  if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
-    throw new RangeError(`${name} must be a finite, non-negative number`);
-  }
-}
 
 function validateBatchSize(value: number): void {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -112,12 +112,14 @@ export class BatchFlight<K, V> {
 
   /** Queues multiple keys, short-circuiting `[]`, and preserves per-item `Error` entries instead of failing the batch. */
   async loadMany(keys: readonly K[]): Promise<Array<V | Error>> {
-    // Bug 3.3 fix: Short-circuit empty input — no timer, no batchFn invocation.
     if (keys.length === 0) {
       return [];
     }
 
-    const entries = keys.map((key) => this.enqueue(key));
+    // Pre-serialize all keys before mutating pending so a throwing keySerializer
+    // rejects cleanly without leaving partial entries queued.
+    const serializedKeys = keys.map((key) => this.keySerializer(key));
+    const entries = keys.map((key, index) => this.enqueue(key, serializedKeys[index]!));
     return Promise.all(
       entries.map((entry) =>
         entry.promise.then(
@@ -133,8 +135,8 @@ export class BatchFlight<K, V> {
     );
   }
 
-  private enqueue(key: K): PendingKey<K, V> {
-    const serializedKey = this.keySerializer(key);
+  private enqueue(key: K, precomputedSerializedKey?: string): PendingKey<K, V> {
+    const serializedKey = precomputedSerializedKey ?? this.keySerializer(key);
     const existing = this.pending.get(serializedKey);
     if (existing !== undefined) {
       return existing;
@@ -169,15 +171,12 @@ export class BatchFlight<K, V> {
       return;
     }
 
+    // Keep the flush timer ref'd while pending keys are queued so CLI scripts
+    // and top-level-await ESM entrypoints do not exit before the batch runs.
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
       this.flush();
     }, this.maxWindowMs);
-
-    // P1 fix: unref so the timer doesn't keep CLI/test processes alive
-    if (typeof this.flushTimer === 'object' && this.flushTimer !== null && 'unref' in this.flushTimer) {
-      (this.flushTimer as { unref(): void }).unref();
-    }
   }
 
   private flush(): void {
@@ -241,8 +240,6 @@ export class BatchFlight<K, V> {
 
       for (const entry of entries) {
         if (!serializedResults.has(entry.serializedKey)) {
-          // Bug 3.2 fix: Use resolveEntry so missing keys become per-item
-          // errors in loadMany() instead of crashing the entire batch.
           this.resolveEntry(entry, new Error(`Batch loader did not return a value for key ${entry.serializedKey}`));
           continue;
         }
@@ -264,55 +261,27 @@ export class BatchFlight<K, V> {
 
   private invokeBatch(keys: readonly K[]): Promise<BatchResponse<K, V>> {
     const controller = new AbortController();
-    const signal = this.timeoutMs === undefined
-      ? controller.signal
-      : AbortSignal.any([controller.signal, AbortSignal.timeout(this.timeoutMs)]);
-    const operation = Promise.resolve().then(() => this.batchFn(keys, signal));
+    const signal = controller.signal;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
-    return this.raceWithAbort(operation, signal);
-  }
+    if (this.timeoutMs !== undefined) {
+      timeoutTimer = setTimeout(() => {
+        controller.abort(createTimeoutError());
+      }, this.timeoutMs);
+      unrefTimer(timeoutTimer);
+    }
 
-  private raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      let settled = false;
-
-      const cleanup = (): void => {
-        signal.removeEventListener('abort', onAbort);
-      };
-
-      const onAbort = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(abortReason(signal));
-      };
-
-      signal.addEventListener('abort', onAbort, { once: true });
+    const operation = Promise.resolve().then(() => {
       if (signal.aborted) {
-        onAbort();
-        return;
+        return Promise.reject(abortReason(signal));
       }
+      return this.batchFn(keys, signal);
+    });
 
-      operation.then(
-        (value) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          cleanup();
-          resolve(value);
-        },
-        (error: unknown) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          cleanup();
-          reject(error);
-        },
-      );
+    return raceWithAbort(operation, signal, abortReason).finally(() => {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+      }
     });
   }
 }

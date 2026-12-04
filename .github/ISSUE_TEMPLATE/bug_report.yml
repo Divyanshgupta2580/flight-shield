@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a concurrency, caching, batching, or TypeScript bug in flight-shield
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **flight-shield**. Please avoid opening public issues for security vulnerabilities (use Private Vulnerability Reporting instead).
+
+  - type: dropdown
+    id: primitive
+    attributes:
+      label: Affected primitive
+      options:
+        - SingleFlight
+        - StampedeShield / MemoryCacheAdapter
+        - BatchFlight
+        - serializeKey
+        - TypeScript types / ESM & CJS exports
+        - Documentation / Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: flight-shield version
+      placeholder: e.g. 3.4.2
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime & version
+      placeholder: e.g. Node.js 22.11.0 / Cloudflare Workers / Next.js 15 / Bun 1.x
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and the production scenario.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Paste a minimal snippet or failing test case reproducing the issue.
+      render: ts
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true

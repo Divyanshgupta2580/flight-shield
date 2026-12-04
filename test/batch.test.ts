@@ -264,6 +264,62 @@ describe('BatchFlight', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(batchFnCalled).toBe(false);
   });
+
+  it('aborts and rejects when timeoutMs elapses', async () => {
+    let aborted = false;
+    const batch = new BatchFlight<number, string>(
+      (_keys, signal) =>
+        new Promise<string[]>((_resolve) => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+          });
+        }),
+      { maxWindowMs: 1, timeoutMs: 25 },
+    );
+
+    await expect(batch.load(1)).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(aborted).toBe(true);
+  });
+
+  it('loadMany rejects cleanly without partial enqueue if keySerializer throws', async () => {
+    let batchFnCalled = false;
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batchFnCalled = true;
+        return keys.map((k) => `val:${k}`);
+      },
+      {
+        maxWindowMs: 5,
+        keySerializer: (k) => {
+          if (k < 0) {
+            throw new RangeError('negative keys disallowed');
+          }
+          return String(k);
+        },
+      },
+    );
+
+    await expect(batch.loadMany([1, -1])).rejects.toThrow('negative keys disallowed');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(batchFnCalled).toBe(false);
+  });
+
+  it('keeps the event loop alive while a batch window is pending so top-level await completes', async () => {
+    const batch = new BatchFlight<number, string>(
+      async (keys) => keys.map((k) => `val:${k}`),
+      { maxWindowMs: 10 },
+    );
+
+    const pending = batch.load(1);
+    const activeTimers = (process as unknown as { getActiveResourcesInfo?: () => string[] })
+      .getActiveResourcesInfo?.();
+
+    if (activeTimers !== undefined) {
+      expect(activeTimers).toContain('Timeout');
+    }
+
+    await expect(pending).resolves.toBe('val:1');
+  });
 });
 
 // =========================================================================

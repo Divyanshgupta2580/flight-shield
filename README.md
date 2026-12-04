@@ -1,6 +1,23 @@
 # <img src="./assets/logo.svg" alt="" width="32" height="32" align="absmiddle" /> flight-shield
 
+[![npm version](https://img.shields.io/npm/v/flight-shield)](https://www.npmjs.com/package/flight-shield)
+[![npm downloads](https://img.shields.io/npm/dm/flight-shield)](https://www.npmjs.com/package/flight-shield)
+[![CI](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml)
+[![Socket Badge](https://socket.dev/api/badge/npm/package/flight-shield)](https://socket.dev/npm/package/flight-shield)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](https://www.npmjs.com/package/flight-shield)
+[![License: MIT](https://img.shields.io/npm/l/flight-shield)](./LICENSE)
+
 `flight-shield` helps protect Node.js services from redundant upstream I/O by coalescing concurrent identical requests, guarding caches against stampedes, and micro-batching sequential reads. It has zero runtime dependencies, targets Node.js 20+, and ships ESM and CJS builds with TypeScript types.
+
+### Why not a 10-line `Map<string, Promise>`?
+
+Naive in-memory maps break silently under real production traffic:
+- **ABA cleanup races** delete newly started flights when an older `forget()` call settles late.
+- **Shared mutable objects** let one caller's mutation corrupt responses for every other coalesced caller (`clone: true` prevents this).
+- **XFetch & SWR traps** trigger `NaN` (`0 * -Infinity`) on sub-millisecond loaders, drop stale entries early when Redis TTL uses `expiry` instead of `pxMs`, or resurrect pre-mutation values after `softPurge()`.
+- **Leaked timers & event-loop stalls** keep CLI scripts and serverless workers alive unless timers are `.unref()`'d and cleared on settlement.
+
+See [examples/](./examples/README.md) for runnable demos showing 200 concurrent callers collapsing to 1 DB hit.
 
 ## Quick start
 
@@ -488,6 +505,16 @@ const payload = await singleFlight.do(
 | Loop or GraphQL resolvers trigger dozens of `findById(id)` calls in one tick | `BatchFlight` |
 | Need order-independent canonical string keys from nested objects, `BigInt`, `Set`, `Map` | `serializeKey()` |
 
+### How `flight-shield` compares
+
+| Feature | `flight-shield` | `dataloader` | `async-cache-dedupe` | `bentocache` |
+|---|---|---|---|---|
+| Runtime dependencies | `0` | `0` | `1+` (cache/store deps) | Multi-driver |
+| In-flight `SingleFlight` coalescing | Built-in (`forget`, `abort`, `clone`, `timeoutMs`) | Per-request cache only | Built-in | Built-in |
+| SWR + XFetch probabilistic early refresh | Built-in + `softPurge` + `waitUntil` | No | SWR only (no XFetch) | Grace periods (no XFetch) |
+| Windowed N+1 micro-batching | Built-in (`BatchFlight`) | Built-in | No | No |
+| Circular / `BigInt` / `Set` / `Map` key serializer | Built-in (`serializeKey`) | `cacheKeyFn` | Custom serialize | String keys |
+
 ### Tuning `StampedeShield` (`ttlMs`, `staleTtlMs`, `beta`)
 
 - **Conservative baseline:** `ttlMs: 30_000, staleTtlMs: 120_000, beta: 1` (XFetch standard default).
@@ -557,7 +584,7 @@ Note on burst wall-clock time: coalesced callers share a single I/O round-trip (
 
 ```sh
 npm install
-npm test              # 63 regression tests via vitest
+npm test              # regression tests via vitest
 npm run build         # ESM + CJS + .d.ts / .d.cts via tsup
 npm run check:exports # publint validation
 npm run check:types   # publint + @arethetypeswrong/cli tarball check

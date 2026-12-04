@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest a real-world improvement or integration recipe for flight-shield
+title: '[Feature]: '
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / real-world use case
+      description: Describe the bottleneck, failure mode, or integration gap you ran into.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution or API
+      description: Share how you would like this to look (remember flight-shield keeps zero runtime dependencies).
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+      description: Have you worked around this using custom adapters, wrappers, or another library?
+    validations:
+      required: false
