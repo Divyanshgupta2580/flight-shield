@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.4.3] — 2026-12-04
+
+### Added
+
+- **Zero-dependency `createRedisAdapter(client, options?)`:** Structural adapter supporting `node-redis` v4/v5, `ioredis` (auto-detected), and Upstash Redis (`mode: 'upstash'`), with optional key `prefix`, custom serializers, and automatic `pxMs` (`ttlMs + staleTtlMs`) TTL handling.
+- **Fail-open `onCacheError` on `StampedeShield`:** When `onCacheError(error, op, key)` is provided on `getOrSet()`, `getOrSetWithMeta()`, or `softPurge()`, cache read errors fall back to `loader` (coalesced through `SingleFlight`) and cache write/delete errors report cleanly without crashing requests.
+- **`StampedeShield.getOrSetWithMeta()`:** Returns `{ value, status, revalidated, shared, coalescedCount, cacheError }` for cache hit/stale/miss observability and telemetry.
+- **Per-caller `signal` in `FlightOptions<T>`:** Passing `req.signal` (or any `AbortSignal`) rejects only that caller on cancellation while allowing shared `SingleFlight` / `StampedeShield` upstream work and background SWR refreshes to finish for remaining callers.
+
+### Documentation & Tooling
+
+- Simplified the README "Why not a 10-line `Map`?" callout, updated quickstart/reference examples to use `createRedisAdapter`, removed the Socket badge from the README header, added `examples/04-redis-fail-open-and-meta.mjs`, and upgraded `.github/workflows/codeql.yml` to `github/codeql-action@v4`.
+
+### Tests
+
+- Added regression and unit tests for `createRedisAdapter`, `onCacheError`, `getOrSetWithMeta()`, and per-caller `signal` across `test/redis.test.ts`, `test/shield.test.ts`, and `test/singleflight.test.ts`. Total: **82 tests**.
+
+---
+
 ## [3.4.2] — 2026-12-04
 
 ### Fixed
@@ -203,6 +222,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+[3.4.3]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.2...v3.4.3
 [3.4.2]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.0...v3.4.1
 [3.4.0]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.3.0...v3.4.0

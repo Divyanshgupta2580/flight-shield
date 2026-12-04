@@ -17,6 +17,11 @@ export interface FlightOptions<T> {
   clone?: boolean | ((val: T) => T);
   /** Maximum coalesce window in milliseconds before evicting the key so new callers start a fresh flight. */
   maxFlightWindowMs?: number;
+  /**
+   * Optional per-caller `AbortSignal`. When this signal aborts, only this caller's
+   * returned Promise rejects — the shared upstream flight continues for remaining callers.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -47,6 +52,10 @@ function getAbortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new Error('The flight was aborted');
 }
 
+function getCallerAbortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+}
+
 /**
  * Deduplicates concurrent async operations keyed by string so N identical
  * callers share a single upstream execution.
@@ -68,10 +77,15 @@ export class SingleFlight {
     validateNonNegativeDuration('timeoutMs', options?.timeoutMs);
     validateNonNegativeDuration('maxFlightWindowMs', options?.maxFlightWindowMs);
 
+    const callerSignal = options?.signal;
+    if (callerSignal?.aborted) {
+      return Promise.reject(getCallerAbortReason(callerSignal));
+    }
+
     const current = this.inflight.get(key) as FlightEntry<T> | undefined;
     if (current !== undefined) {
       current.callers += 1;
-      return this.resultFor(current, options);
+      return this.resultFor(current, options, callerSignal);
     }
 
     const entry = this.createEntry(fn, options);
@@ -93,7 +107,7 @@ export class SingleFlight {
     };
     void entry.promise.then(onSettled, onSettled);
 
-    return this.resultFor(entry, options);
+    return this.resultFor(entry, options, callerSignal);
   }
 
   /** Executes `fn` once per active `key` and shares the resolved value or error across concurrent callers. */
@@ -192,8 +206,12 @@ export class SingleFlight {
     };
   }
 
-  private resultFor<T>(entry: FlightEntry<T>, options?: FlightOptions<T>): Promise<FlightResult<T>> {
-    return entry.promise.then((value) => {
+  private resultFor<T>(
+    entry: FlightEntry<T>,
+    options?: FlightOptions<T>,
+    callerSignal?: AbortSignal,
+  ): Promise<FlightResult<T>> {
+    const resultPromise = entry.promise.then((value) => {
       const coalescedCount = entry.callers;
       return {
         value: cloneValue(value, options?.clone),
@@ -201,6 +219,12 @@ export class SingleFlight {
         coalescedCount,
       };
     });
+
+    if (callerSignal === undefined) {
+      return resultPromise;
+    }
+
+    return raceWithAbort(resultPromise, callerSignal, getCallerAbortReason);
   }
 
   private installWindowTimer<T>(

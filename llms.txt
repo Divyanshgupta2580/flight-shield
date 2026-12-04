@@ -11,6 +11,7 @@ import {
   singleFlight,
   StampedeShield,
   MemoryCacheAdapter,
+  createRedisAdapter,
   BatchFlight,
   serializeKey,
   flightShield,
@@ -21,7 +22,12 @@ import type {
   FlightResult,
   ShieldEnvelope,
   CacheAdapter,
+  CacheHitStatus,
+  CacheOperation,
+  RedisAdapterOptions,
+  RedisClientLike,
   ShieldOptions,
+  ShieldResult,
   BatchOptions,
 } from "flight-shield";
 ```
@@ -36,12 +42,13 @@ import type {
 - `wrap<Args extends unknown[], T>(fn: (...args: Args) => Promise<T>, options?: FlightOptions<T> & { keyFn?: (...args: Args) => string }): (...args: Args) => Promise<T>` (preserves `this`, passes original `args` to `fn`, auto-keys via `serializeKey({ __len: args.length, __args: args })` when `keyFn` omitted)
 - `forget(key: string): boolean` — removes `key` from map without aborting running waiters.
 - `abort(key: string): boolean` — removes `key` and aborts its `AbortController` (rejects waiters).
-- `FlightOptions<T>`: `{ timeoutMs?: number; clone?: boolean | ((val: T) => T); maxFlightWindowMs?: number }`.
+- `FlightOptions<T>`: `{ timeoutMs?: number; clone?: boolean | ((val: T) => T); maxFlightWindowMs?: number; signal?: AbortSignal }` (`signal` cancels only that caller).
 
 ### 2. StampedeShield (`new StampedeShield<T>(cache?, singleFlightInstance?)`)
 
 - `getOrSet(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<T>`
-- `softPurge(key: string): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed), and prevents in-flight pre-purge loads from overwriting fresh cache entries.
+- `getOrSetWithMeta(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<ShieldResult<T>>` (`{ value, status: "fresh" | "stale" | "miss", revalidated, shared, coalescedCount, cacheError }`)
+- `softPurge(key: string, options?: Pick<ShieldOptions<T>, "onCacheError">): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed), and prevents in-flight pre-purge loads from overwriting fresh cache entries.
 - Each `StampedeShield` creates an isolated `SingleFlight` instance by default (pass `singleFlightInstance` explicitly only when sharing across callers).
 - `ShieldOptions<T>` extends `FlightOptions<T>`:
   - `ttlMs?: number | ((value: T) => number)` (default `60_000`; dynamic returning `0` skips caching; `< 0` throws `RangeError`)
@@ -49,7 +56,9 @@ import type {
   - `beta?: number` (default `1`, XFetch early expiry; `0` disables)
   - `shouldCache?: (value: T) => boolean` (if `false`, returns value without caching)
   - `waitUntil?: (promise: Promise<unknown>) => void` (keeps SWR background refresh alive on Vercel / Cloudflare Workers / Next.js)
+  - `onCacheError?: (error: unknown, operation: "get" | "set" | "delete", key: string) => void | Promise<void>` (enables fail-open Redis fallback)
   - `onBackgroundError?: (error: unknown, key: string) => void | Promise<void>`
+- `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep structural adapter for `node-redis`, `ioredis`, and Upstash Redis (`pxMs` handled automatically).
 - `CacheAdapter<T>`: `{ get(key), set(key, envelope, pxMs), delete(key) }`. Use `pxMs` (`ttlMs + staleTtlMs`), not `envelope.expiry`, as the store TTL.
 - `MemoryCacheAdapter<T>`: bounded LRU (`maxEntries = 1000`), lazy expiry on `.get()` and `.size`.
 
@@ -72,6 +81,7 @@ import {
   singleFlight,
   StampedeShield,
   MemoryCacheAdapter,
+  createRedisAdapter,
   BatchFlight,
   serializeKey,
 } from "flight-shield";

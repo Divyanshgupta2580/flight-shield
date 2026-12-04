@@ -25,6 +25,28 @@ export interface ShieldEnvelope<T> {
 
 type MaybePromise<T> = T | Promise<T>;
 
+/** Cache operation identifier passed to `onCacheError`. */
+export type CacheOperation = 'get' | 'set' | 'delete';
+
+/** Cache resolution status returned by `StampedeShield.getOrSetWithMeta()`. */
+export type CacheHitStatus = 'fresh' | 'stale' | 'miss';
+
+/** Result returned by `StampedeShield.getOrSetWithMeta()`. */
+export interface ShieldResult<T> {
+  /** Resolved payload (cloned per caller when `clone` is enabled). */
+  value: T;
+  /** Cache outcome for this call: `'fresh'`, `'stale'`, or `'miss'`. */
+  status: CacheHitStatus;
+  /** `true` when this call initiated an async SWR or XFetch background refresh. */
+  revalidated: boolean;
+  /** `true` when multiple callers coalesced on an upstream foreground load (`status === 'miss'`). */
+  shared: boolean;
+  /** Total callers coalesced onto the foreground flight (`0` on cache hits, `>= 1` on misses). */
+  coalescedCount: number;
+  /** `true` when a cache read or write errored and failed open via `onCacheError`. */
+  cacheError: boolean;
+}
+
 /**
  * CacheAdapter — the contract custom cache backends must implement.
  *
@@ -78,6 +100,20 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
   onBackgroundError?: (error: unknown, key: string) => void | Promise<void>;
 
   /**
+   * Fail-open error hook invoked when `cache.get()`, `cache.set()`, or `cache.delete()`
+   * throws or rejects (e.g. Redis connection hiccups or timeouts).
+   *
+   * When provided, cache read failures fall back cleanly to `loader` (still coalesced
+   * through `SingleFlight`) and cache write failures return the loaded value instead of
+   * crashing the request.
+   */
+  onCacheError?: (
+    error: unknown,
+    operation: CacheOperation,
+    key: string,
+  ) => void | Promise<void>;
+
+  /**
    * Predicate called **after** the loader resolves.  Return `false` to skip
    * caching the result (e.g. cache misses, error sentinels, or partial data):
    *
@@ -119,8 +155,10 @@ interface NormalizedShieldOptions<T> {
   beta: number;
   timeoutMs?: number;
   maxFlightWindowMs?: number;
+  signal?: AbortSignal;
   clone?: ShieldOptions<T>['clone'];
   onBackgroundError?: ShieldOptions<T>['onBackgroundError'];
+  onCacheError?: ShieldOptions<T>['onCacheError'];
   shouldCache?: ShieldOptions<T>['shouldCache'];
   waitUntil?: ShieldOptions<T>['waitUntil'];
 }
@@ -130,9 +168,18 @@ interface InflightLoadState {
   activeCount: number;
 }
 
+interface LoadOutcome<T> {
+  value: T;
+  cacheWriteError: boolean;
+}
+
 const DEFAULT_TTL_MS = 60_000;
 const DEFAULT_STALE_TTL_MS = 0;
 const DEFAULT_BETA = 1;
+
+function getCallerAbortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+}
 
 /**
  * Bounded in-memory LRU cache implementing `CacheAdapter<T>`.
@@ -247,8 +294,40 @@ export class StampedeShield<T> {
     loader: ShieldLoader<T>,
     options: ShieldOptions<T> = {},
   ): Promise<T> {
+    const result = await this.getOrSetWithMeta(key, loader, options);
+    return result.value;
+  }
+
+  /**
+   * Executes `getOrSet` and returns cache telemetry (`status`, `revalidated`,
+   * `shared`, `coalescedCount`, `cacheError`) alongside the resolved value.
+   */
+  async getOrSetWithMeta(
+    key: string,
+    loader: ShieldLoader<T>,
+    options: ShieldOptions<T> = {},
+  ): Promise<ShieldResult<T>> {
     const normalized = this.normalizeOptions(options);
-    const envelope = await this.cache.get(key);
+    if (normalized.signal?.aborted) {
+      throw getCallerAbortReason(normalized.signal);
+    }
+
+    let envelope: ShieldEnvelope<T> | null | undefined;
+    let cacheReadError = false;
+    try {
+      envelope = await this.cache.get(key);
+    } catch (error) {
+      if (normalized.onCacheError === undefined) {
+        throw error;
+      }
+      cacheReadError = true;
+      await this.reportCacheError(error, 'get', key, normalized.onCacheError);
+    }
+
+    if (normalized.signal?.aborted) {
+      throw getCallerAbortReason(normalized.signal);
+    }
+
     const now = Date.now();
 
     if (envelope !== null && envelope !== undefined) {
@@ -260,26 +339,47 @@ export class StampedeShield<T> {
         const shouldRefresh =
           now - safeDelta * normalized.beta * Math.log(safeRandom) >= envelope.expiry;
 
-        if (shouldRefresh) {
-          this.startBackgroundRefresh(key, loader, normalized);
-        }
+        const revalidated = shouldRefresh
+          ? this.startBackgroundRefresh(key, loader, normalized)
+          : false;
 
-        return cloneValue(envelope.value, normalized.clone);
+        return {
+          value: cloneValue(envelope.value, normalized.clone),
+          status: 'fresh',
+          revalidated,
+          shared: false,
+          coalescedCount: 0,
+          cacheError: false,
+        };
       }
 
       if (now < envelope.staleExpiry) {
-        this.startBackgroundRefresh(key, loader, normalized);
-        return cloneValue(envelope.value, normalized.clone);
+        const revalidated = this.startBackgroundRefresh(key, loader, normalized);
+        return {
+          value: cloneValue(envelope.value, normalized.clone),
+          status: 'stale',
+          revalidated,
+          shared: false,
+          coalescedCount: 0,
+          cacheError: false,
+        };
       }
     }
 
-    const value = await this.singleFlight.do(
+    const flightResult = await this.singleFlight.doWithMeta(
       key,
       (signal) => this.loadAndStore(key, loader, normalized, signal),
-      this.flightOptions(normalized),
+      this.foregroundFlightOptions(normalized),
     );
 
-    return cloneValue(value, normalized.clone);
+    return {
+      value: cloneValue(flightResult.value.value, normalized.clone),
+      status: 'miss',
+      revalidated: false,
+      shared: flightResult.shared,
+      coalescedCount: flightResult.coalescedCount,
+      cacheError: cacheReadError || flightResult.value.cacheWriteError,
+    };
   }
 
   private normalizeOptions(options: ShieldOptions<T>): NormalizedShieldOptions<T> {
@@ -312,14 +412,29 @@ export class StampedeShield<T> {
       beta,
       timeoutMs: options.timeoutMs,
       maxFlightWindowMs: options.maxFlightWindowMs,
+      signal: options.signal,
       clone: options.clone,
       onBackgroundError: options.onBackgroundError,
+      onCacheError: options.onCacheError,
       shouldCache: options.shouldCache,
       waitUntil: options.waitUntil,
     };
   }
 
-  private flightOptions(options: NormalizedShieldOptions<T>): FlightOptions<T> {
+  private foregroundFlightOptions(
+    options: NormalizedShieldOptions<T>,
+  ): FlightOptions<LoadOutcome<T>> {
+    return {
+      timeoutMs: options.timeoutMs,
+      maxFlightWindowMs: options.maxFlightWindowMs,
+      signal: options.signal,
+    };
+  }
+
+  private backgroundFlightOptions(
+    options: NormalizedShieldOptions<T>,
+  ): FlightOptions<LoadOutcome<T>> {
+    // Background SWR refreshes must never inherit the triggering caller's HTTP AbortSignal.
     return {
       timeoutMs: options.timeoutMs,
       maxFlightWindowMs: options.maxFlightWindowMs,
@@ -331,7 +446,7 @@ export class StampedeShield<T> {
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
     signal: AbortSignal,
-  ): Promise<T> {
+  ): Promise<LoadOutcome<T>> {
     let loadState = this.inflightLoadStates.get(key);
     if (loadState === undefined) {
       loadState = { epoch: 0, activeCount: 0 };
@@ -349,11 +464,11 @@ export class StampedeShield<T> {
       // If softPurge ran while this load was in flight, avoid writing stale pre-purge
       // data back into the cache as fresh.
       if (loadState.epoch !== capturedEpoch) {
-        return value;
+        return { value, cacheWriteError: false };
       }
 
       if (options.shouldCache !== undefined && !options.shouldCache(value)) {
-        return value;
+        return { value, cacheWriteError: false };
       }
 
       const resolvedTtlMs = typeof options.ttlMs === 'function'
@@ -363,7 +478,7 @@ export class StampedeShield<T> {
       validateNonNegativeDuration('ttlMs (dynamic)', resolvedTtlMs);
 
       if (resolvedTtlMs === 0) {
-        return value;
+        return { value, cacheWriteError: false };
       }
 
       const expiry = Date.now() + resolvedTtlMs;
@@ -375,11 +490,19 @@ export class StampedeShield<T> {
       };
 
       if (loadState.epoch !== capturedEpoch) {
-        return value;
+        return { value, cacheWriteError: false };
       }
 
-      await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
-      return value;
+      try {
+        await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
+        return { value, cacheWriteError: false };
+      } catch (error) {
+        if (options.onCacheError === undefined) {
+          throw error;
+        }
+        await this.reportCacheError(error, 'set', key, options.onCacheError);
+        return { value, cacheWriteError: true };
+      }
     } finally {
       loadState.activeCount -= 1;
       if (loadState.activeCount === 0 && this.inflightLoadStates.get(key) === loadState) {
@@ -408,7 +531,10 @@ export class StampedeShield<T> {
    * // next read returns stale instantly, refreshes once in background
    * ```
    */
-  async softPurge(key: string): Promise<void> {
+  async softPurge(
+    key: string,
+    options?: Pick<ShieldOptions<T>, 'onCacheError'>,
+  ): Promise<void> {
     // Invalidate any in-flight load before awaiting cache.get so pre-mutation
     // results cannot overwrite the cache as fresh, and allow subsequent reads
     // to start a new post-mutation flight immediately.
@@ -419,7 +545,18 @@ export class StampedeShield<T> {
     this.backgroundRefreshes.delete(key);
     this.singleFlight.forget(key);
 
-    const envelope = await this.cache.get(key);
+    const onCacheError = options?.onCacheError;
+    let envelope: ShieldEnvelope<T> | null | undefined;
+    try {
+      envelope = await this.cache.get(key);
+    } catch (error) {
+      if (onCacheError === undefined) {
+        throw error;
+      }
+      await this.reportCacheError(error, 'get', key, onCacheError);
+      return;
+    }
+
     if (envelope === null || envelope === undefined) {
       return;
     }
@@ -433,32 +570,46 @@ export class StampedeShield<T> {
 
     const remainingPxMs = Math.max(0, envelope.staleExpiry - Date.now());
     if (remainingPxMs === 0) {
-      await this.cache.delete(key);
+      try {
+        await this.cache.delete(key);
+      } catch (error) {
+        if (onCacheError === undefined) {
+          throw error;
+        }
+        await this.reportCacheError(error, 'delete', key, onCacheError);
+      }
       return;
     }
 
-    await this.cache.set(key, purged, remainingPxMs);
+    try {
+      await this.cache.set(key, purged, remainingPxMs);
+    } catch (error) {
+      if (onCacheError === undefined) {
+        throw error;
+      }
+      await this.reportCacheError(error, 'set', key, onCacheError);
+    }
   }
 
   private startBackgroundRefresh(
     key: string,
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
-  ): void {
+  ): boolean {
     if (this.backgroundRefreshes.has(key)) {
-      return;
+      return false;
     }
 
-    let refresh: Promise<T>;
+    let refresh: Promise<LoadOutcome<T>>;
     try {
       refresh = this.singleFlight.do(
         key,
         (signal) => this.loadAndStore(key, loader, options, signal),
-        this.flightOptions(options),
+        this.backgroundFlightOptions(options),
       );
     } catch (error) {
       void this.reportBackgroundError(key, error, options.onBackgroundError);
-      return;
+      return false;
     }
 
     let work!: Promise<void>;
@@ -478,6 +629,8 @@ export class StampedeShield<T> {
     if (options.waitUntil !== undefined) {
       options.waitUntil(work);
     }
+
+    return true;
   }
 
   private async reportBackgroundError(
@@ -493,6 +646,19 @@ export class StampedeShield<T> {
       await handler(error, key);
     } catch {
       // Error hooks must not become unhandled background rejections.
+    }
+  }
+
+  private async reportCacheError(
+    error: unknown,
+    operation: CacheOperation,
+    key: string,
+    handler: NonNullable<ShieldOptions<T>['onCacheError']>,
+  ): Promise<void> {
+    try {
+      await handler(error, operation, key);
+    } catch {
+      // Cache error hooks must never become unhandled or fail open fallback.
     }
   }
 }

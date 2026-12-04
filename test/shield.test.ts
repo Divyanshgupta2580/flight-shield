@@ -872,4 +872,154 @@ describe('softPurge', () => {
 
     nowSpy.mockRestore();
   });
+
+  it('fails open on cache.get and cache.set errors when onCacheError is provided', async () => {
+    const errors: Array<{ op: string; key: string; message: string }> = [];
+    const brokenCache = {
+      get: vi.fn().mockRejectedValue(new Error('redis read timeout')),
+      set: vi.fn().mockRejectedValue(new Error('redis write readonly')),
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
+    const shield = new StampedeShield<string>(brokenCache);
+    let loaderCalls = 0;
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        shield.getOrSetWithMeta(
+          'resilient-key',
+          async () => {
+            loaderCalls += 1;
+            await delay(10);
+            return 'db-value';
+          },
+          {
+            ttlMs: 30_000,
+            staleTtlMs: 60_000,
+            onCacheError: (err, op, key) => {
+              errors.push({ op, key, message: (err as Error).message });
+              throw new Error('hook error must be swallowed');
+            },
+          },
+        ),
+      ),
+    );
+
+    expect(loaderCalls).toBe(1);
+    expect(results.every((r) => r.value === 'db-value')).toBe(true);
+    expect(results.every((r) => r.status === 'miss')).toBe(true);
+    expect(results.every((r) => r.cacheError === true)).toBe(true);
+    expect(results.every((r) => r.coalescedCount === 10 && r.shared)).toBe(true);
+    expect(errors.some((e) => e.op === 'get')).toBe(true);
+    expect(errors.some((e) => e.op === 'set')).toBe(true);
+  });
+
+  it('rethrows cache errors when onCacheError is omitted', async () => {
+    const brokenCache = {
+      get: vi.fn().mockRejectedValue(new Error('redis down')),
+      set: vi.fn().mockResolvedValue(undefined),
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
+    const shield = new StampedeShield<string>(brokenCache);
+
+    await expect(
+      shield.getOrSet('strict-key', async () => 'fallback'),
+    ).rejects.toThrow('redis down');
+  });
+
+  it('getOrSetWithMeta reports miss, fresh, XFetch, and stale telemetry accurately', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+    let calls = 0;
+    let releaseRefresh!: (v: string) => void;
+    const refreshGate = new Promise<string>((resolve) => {
+      releaseRefresh = resolve;
+    });
+
+    const loader = async (): Promise<string> => {
+      calls += 1;
+      if (calls === 1) return 'v1';
+      return refreshGate;
+    };
+
+    // 1. Cold miss (2 concurrent callers)
+    const [miss1, miss2] = await Promise.all([
+      shield.getOrSetWithMeta('meta-key', loader, { ttlMs: 1_000, staleTtlMs: 5_000 }),
+      shield.getOrSetWithMeta('meta-key', loader, { ttlMs: 1_000, staleTtlMs: 5_000 }),
+    ]);
+    expect(miss1).toEqual({
+      value: 'v1',
+      status: 'miss',
+      revalidated: false,
+      shared: true,
+      coalescedCount: 2,
+      cacheError: false,
+    });
+    expect(miss2.status).toBe('miss');
+
+    // 2. Fresh hit without XFetch
+    const freshHit = await shield.getOrSetWithMeta('meta-key', loader, {
+      ttlMs: 1_000,
+      staleTtlMs: 5_000,
+      beta: 0,
+    });
+    expect(freshHit).toEqual({
+      value: 'v1',
+      status: 'fresh',
+      revalidated: false,
+      shared: false,
+      coalescedCount: 0,
+      cacheError: false,
+    });
+
+    // 3. Stale hits after softPurge: only initiator reports revalidated: true
+    await shield.softPurge('meta-key');
+    const staleReads = await Promise.all([
+      shield.getOrSetWithMeta('meta-key', loader, { ttlMs: 1_000, staleTtlMs: 5_000 }),
+      shield.getOrSetWithMeta('meta-key', loader, { ttlMs: 1_000, staleTtlMs: 5_000 }),
+      shield.getOrSetWithMeta('meta-key', loader, { ttlMs: 1_000, staleTtlMs: 5_000 }),
+    ]);
+    expect(staleReads.every((r) => r.status === 'stale' && r.value === 'v1')).toBe(true);
+    expect(staleReads.filter((r) => r.revalidated)).toHaveLength(1);
+
+    releaseRefresh('v2');
+    await flushAsyncWork();
+    expect(cache.get('meta-key')?.value).toBe('v2');
+  });
+
+  it('per-caller signal aborts only that caller in StampedeShield without cancelling shared load', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+    const ac1 = new AbortController();
+    let release!: (v: string) => void;
+    const gate = new Promise<string>((resolve) => { release = resolve; });
+
+    const c1 = shield.getOrSet('sig-key', () => gate, { signal: ac1.signal });
+    const c2 = shield.getOrSet('sig-key', () => gate);
+
+    ac1.abort(new Error('request aborted'));
+    await expect(c1).rejects.toThrow('request aborted');
+
+    release('loaded');
+    await expect(c2).resolves.toBe('loaded');
+    expect(cache.get('sig-key')?.value).toBe('loaded');
+  });
+
+  it('softPurge supports fail-open onCacheError across get/set/delete', async () => {
+    const ops: string[] = [];
+    const brokenCache = {
+      get: vi.fn().mockRejectedValue(new Error('read fail')),
+      set: vi.fn().mockResolvedValue(undefined),
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
+    const shield = new StampedeShield(brokenCache);
+
+    await expect(
+      shield.softPurge('k', {
+        onCacheError: (_err, op) => {
+          ops.push(op);
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(ops).toEqual(['get']);
+  });
 });

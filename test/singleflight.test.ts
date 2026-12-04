@@ -289,6 +289,59 @@ describe('SingleFlight', () => {
     await expect(first).rejects.toMatchObject({ name: 'TimeoutError' });
     expect(aborted).toBe(true);
   });
+
+  it('rejects immediately when caller signal is already aborted without starting fn', async () => {
+    const singleFlight = new SingleFlight();
+    const ac = new AbortController();
+    ac.abort(new Error('client disconnected'));
+    let invoked = false;
+
+    await expect(
+      singleFlight.do('pre-aborted-caller', async () => {
+        invoked = true;
+        return 'ok';
+      }, { signal: ac.signal }),
+    ).rejects.toThrow('client disconnected');
+
+    expect(invoked).toBe(false);
+    expect(singleFlight.inFlightCount).toBe(0);
+  });
+
+  it('aborts only the cancelling caller without cancelling shared flight for remaining callers', async () => {
+    const singleFlight = new SingleFlight();
+    let release!: (value: string) => void;
+    const gate = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    let flightAborted = false;
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+
+    const caller1 = singleFlight.do(
+      'shared-caller-signal',
+      (signal) => {
+        signal.addEventListener('abort', () => {
+          flightAborted = true;
+        });
+        return gate;
+      },
+      { signal: ac1.signal },
+    );
+
+    const caller2 = singleFlight.do(
+      'shared-caller-signal',
+      () => gate,
+      { signal: ac2.signal },
+    );
+
+    ac1.abort(new Error('caller-1-cancelled'));
+    await expect(caller1).rejects.toThrow('caller-1-cancelled');
+
+    expect(flightAborted).toBe(false);
+    release('shared-success');
+    await expect(caller2).resolves.toBe('shared-success');
+  });
 });
 
 describe('serializeKey', () => {

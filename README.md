@@ -3,7 +3,6 @@
 [![npm version](https://img.shields.io/npm/v/flight-shield)](https://www.npmjs.com/package/flight-shield)
 [![npm downloads](https://img.shields.io/npm/dm/flight-shield)](https://www.npmjs.com/package/flight-shield)
 [![CI](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/mayankcodes-dev/flight-shield/actions/workflows/ci.yml)
-[![Socket Badge](https://socket.dev/api/badge/npm/package/flight-shield)](https://socket.dev/npm/package/flight-shield)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](https://www.npmjs.com/package/flight-shield)
 [![License: MIT](https://img.shields.io/npm/l/flight-shield)](./LICENSE)
 
@@ -11,13 +10,13 @@
 
 ### Why not a 10-line `Map<string, Promise>`?
 
-Naive in-memory maps break silently under real production traffic:
-- **ABA cleanup races** delete newly started flights when an older `forget()` call settles late.
-- **Shared mutable objects** let one caller's mutation corrupt responses for every other coalesced caller (`clone: true` prevents this).
-- **XFetch & SWR traps** trigger `NaN` (`0 * -Infinity`) on sub-millisecond loaders, drop stale entries early when Redis TTL uses `expiry` instead of `pxMs`, or resurrect pre-mutation values after `softPurge()`.
-- **Leaked timers & event-loop stalls** keep CLI scripts and serverless workers alive unless timers are `.unref()`'d and cleared on settlement.
+A quick `Map` works in a demo, then breaks under real traffic:
+- **Shared object mutations:** One caller changing a returned object corrupts it for every concurrent caller (`clone: true` prevents this).
+- **Disconnect & timeout leaks:** Cancelling one HTTP request can kill everyone else's flight — or leave slow work and timers hanging after timeouts (`signal` + `timeoutMs`).
+- **Cache purge races:** Slow queries that started before an update can overwrite fresh writes once they finish (`softPurge()` prevents this).
+- **Redis hiccups & early expiry:** Dropping a Redis packet crashes the route unless cache errors fail open (`onCacheError`), and wrong TTL math drops stale fallbacks (`createRedisAdapter()` handles this).
 
-See [examples/](./examples/README.md) for runnable demos showing 200 concurrent callers collapsing to 1 DB hit.
+See [examples/](./examples/README.md) for runnable demos.
 
 ## Quick start
 
@@ -30,6 +29,7 @@ import {
   singleFlight,
   StampedeShield,
   MemoryCacheAdapter,
+  createRedisAdapter,
   BatchFlight,
 } from "flight-shield";
 
@@ -39,8 +39,9 @@ const user = await singleFlight.do(
   (signal) => db.getUser(id, signal),
 );
 
-// 2. Cache with stale-while-revalidate and XFetch stampede protection
+// 2. Cache with SWR + XFetch (in-memory or Redis in 2 lines)
 const shield = new StampedeShield(new MemoryCacheAdapter());
+// const shield = new StampedeShield(createRedisAdapter(redisClient));
 const product = await shield.getOrSet(
   `product:${id}`,
   (signal) => db.getProduct(id, signal),
@@ -62,15 +63,15 @@ See the collapsible [Reference](#reference) sections below for full API signatur
 Every primitive exposes per-call or per-instance options with safe defaults:
 
 ```ts
-// SingleFlight: isolate caller references and bound flight lifetime
+// SingleFlight: isolate caller references, bound flight lifetime, and support per-caller cancel
 const user = await singleFlight.do(
   `user:${id}`,
   (signal) => db.getUser(id, signal),
-  { timeoutMs: 2_000, clone: true, maxFlightWindowMs: 500 },
+  { timeoutMs: 2_000, clone: true, maxFlightWindowMs: 500, signal: req.signal },
 );
 
-// StampedeShield: dynamic TTL, miss filtering, serverless keepalive, soft purge
-const item = await shield.getOrSet(
+// StampedeShield: dynamic TTL, fail-open Redis errors, telemetry, soft purge
+const { value: item, status, shared } = await shield.getOrSetWithMeta(
   `item:${id}`,
   (signal) => db.getItem(id, signal),
   {
@@ -79,6 +80,7 @@ const item = await shield.getOrSet(
     beta: 1,
     shouldCache: (val) => val !== null,
     waitUntil: ctx.waitUntil.bind(ctx),
+    onCacheError: (err, op, key) => logger.warn({ err, op, key }),
     onBackgroundError: (err, key) => logger.warn({ err, key }),
   },
 );
@@ -126,6 +128,7 @@ export const singleFlight: SingleFlight;        // alias of defaultSingleFlight
 | `timeoutMs` | `number` | `undefined` | Aborts the internal `AbortSignal` after `timeoutMs` ms and rejects all waiters. Must be finite and `>= 0`. |
 | `clone` | `boolean \| ((val: T) => T)` | `false` | Clones the resolved value per caller (including initiator). `true` tries `structuredClone`, falls back to `JSON.parse(JSON.stringify(v))`, then identity if uncloneable (functions, symbols, circular without `toJSON`). |
 | `maxFlightWindowMs` | `number` | `undefined` | Evicts the active key from the in-flight map after `maxFlightWindowMs` ms without aborting running work; subsequent callers start a new flight. Timer is `.unref()`'d. |
+| `signal` | `AbortSignal` | `undefined` | Per-caller cancellation signal (e.g. `req.signal`). Rejects only that caller if aborted, leaving the shared upstream flight running for remaining callers. |
 
 ### `FlightResult<T>`
 
@@ -190,7 +193,12 @@ class StampedeShield<T> {
     loader: (signal: AbortSignal) => Promise<T>,
     options?: ShieldOptions<T>,
   ): Promise<T>;
-  softPurge(key: string): Promise<void>;
+  getOrSetWithMeta(
+    key: string,
+    loader: (signal: AbortSignal) => Promise<T>,
+    options?: ShieldOptions<T>,
+  ): Promise<ShieldResult<T>>;
+  softPurge(key: string, options?: Pick<ShieldOptions<T>, "onCacheError">): Promise<void>;
 }
 ```
 
@@ -203,10 +211,23 @@ class StampedeShield<T> {
 | `beta` | `number` | `1` | XFetch aggressiveness (`0` disables probabilistic early refresh). Finite and `>= 0`. |
 | `shouldCache` | `(value: T) => boolean` | `undefined` | Evaluated after `loader` resolves. Returning `false` returns `value` to callers without storing it in `cache`. |
 | `waitUntil` | `(promise: Promise<unknown>) => void` | `undefined` | Receives background refresh promises so serverless runtimes (Cloudflare Workers, Vercel, Next.js `unstable_after`) do not terminate refreshes early. |
+| `onCacheError` | `(error: unknown, op: "get" \| "set" \| "delete", key: string) => void \| Promise<void>` | `undefined` | Fail-open hook invoked when `cache.get`, `set`, or `delete` rejects (e.g. Redis timeouts). Cache reads fall back to `loader`; cache writes still return the loaded value. |
 | `onBackgroundError` | `(error: unknown, key: string) => void \| Promise<void>` | `undefined` | Invoked if a background refresh rejects; omissions and throws inside this hook are caught safely. |
 | `clone` | `boolean \| ((val: T) => T)` | `false` | Applied once when `getOrSet` returns cached or loaded values. |
 | `timeoutMs` | `number` | `undefined` | Aborts the `loader` `AbortSignal` via `SingleFlight`. |
 | `maxFlightWindowMs` | `number` | `undefined` | Forwarded to `SingleFlight` for foreground loads. |
+| `signal` | `AbortSignal` | `undefined` | Per-caller `AbortSignal`; rejects only that caller without cancelling shared foreground loads or background SWR refreshes. |
+
+### `ShieldResult<T>` (`getOrSetWithMeta`)
+
+| Field | Type | Description |
+|---|---|---|
+| `value` | `T` | Resolved payload for this caller. |
+| `status` | `"fresh" \| "stale" \| "miss"` | Whether the response came from fresh cache, stale cache, or an upstream load. |
+| `revalidated` | `boolean` | `true` when this call initiated an async SWR or XFetch background refresh. |
+| `shared` | `boolean` | `true` when multiple callers coalesced onto a cold/expired upstream flight. |
+| `coalescedCount` | `number` | Total callers attached to the upstream flight (`0` on cache hits). |
+| `cacheError` | `boolean` | `true` when a cache read or write failed and fell back via `onCacheError`. |
 
 ### Read state machine (`getOrSet`)
 
@@ -258,61 +279,28 @@ Contract for custom adapters:
 
 `MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries })`, default `1_000`, positive safe integer). `cache.size` evicts expired entries before returning count; `.get(key)` promotes the entry to most-recently-used; `.clear()` removes all entries.
 
-### Redis adapter examples
+### Redis adapter (2-line setup via `createRedisAdapter`)
 
-Using `redis` (node-redis v4+):
+`createRedisAdapter(client, options?)` works with `node-redis` v4/v5, `ioredis`, and Upstash Redis (`mode: "upstash"`) with zero extra dependencies, and automatically persists using `pxMs` (`ttlMs + staleTtlMs`).
 
 ```ts
+// Using node-redis v4/v5:
 import { createClient } from "redis";
-import { StampedeShield, type CacheAdapter, type ShieldEnvelope } from "flight-shield";
+import { StampedeShield, createRedisAdapter } from "flight-shield";
 
-const redis = createClient();
-
-class RedisCacheAdapter<T> implements CacheAdapter<T> {
-  async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
-    const raw = await redis.get(key);
-    return raw ? (JSON.parse(raw) as ShieldEnvelope<T>) : undefined;
-  }
-
-  async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
-    if (pxMs <= 0) return;
-    await redis.set(key, JSON.stringify(envelope), { PX: Math.ceil(pxMs) });
-  }
-
-  async delete(key: string): Promise<void> {
-    await redis.del(key);
-  }
-}
-
-export const shield = new StampedeShield(new RedisCacheAdapter());
+const redis = await createClient().connect();
+export const shield = new StampedeShield(createRedisAdapter(redis, { prefix: "app:" }));
 ```
-
-Using `ioredis`:
 
 ```ts
+// Using ioredis (auto-detected):
 import Redis from "ioredis";
-import { StampedeShield, type CacheAdapter, type ShieldEnvelope } from "flight-shield";
+import { StampedeShield, createRedisAdapter } from "flight-shield";
 
-const redis = new Redis();
-
-class IORedisCacheAdapter<T> implements CacheAdapter<T> {
-  async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
-    const raw = await redis.get(key);
-    return raw ? (JSON.parse(raw) as ShieldEnvelope<T>) : undefined;
-  }
-
-  async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
-    if (pxMs <= 0) return;
-    await redis.set(key, JSON.stringify(envelope), "PX", Math.ceil(pxMs));
-  }
-
-  async delete(key: string): Promise<void> {
-    await redis.del(key);
-  }
-}
-
-export const shield = new StampedeShield(new IORedisCacheAdapter());
+export const shield = new StampedeShield(createRedisAdapter(new Redis(), { prefix: "app:" }));
 ```
+
+Options for `createRedisAdapter`: `{ prefix?, mode?: "auto" | "node-redis" | "ioredis" | "upstash", serialize?, deserialize? }`.
 
 </details>
 
@@ -510,8 +498,8 @@ const payload = await singleFlight.do(
 | Feature | `flight-shield` | `dataloader` | `async-cache-dedupe` | `bentocache` |
 |---|---|---|---|---|
 | Runtime dependencies | `0` | `0` | `1+` (cache/store deps) | Multi-driver |
-| In-flight `SingleFlight` coalescing | Built-in (`forget`, `abort`, `clone`, `timeoutMs`) | Per-request cache only | Built-in | Built-in |
-| SWR + XFetch probabilistic early refresh | Built-in + `softPurge` + `waitUntil` | No | SWR only (no XFetch) | Grace periods (no XFetch) |
+| In-flight `SingleFlight` coalescing | Built-in (`forget`, `abort`, `clone`, `timeoutMs`, per-caller `signal`) | Per-request cache only | Built-in | Built-in |
+| SWR + XFetch probabilistic early refresh | Built-in + `softPurge` + `waitUntil` + `onCacheError` + `createRedisAdapter` | No | SWR only (no XFetch) | Grace periods (no XFetch) |
 | Windowed N+1 micro-batching | Built-in (`BatchFlight`) | Built-in | No | No |
 | Circular / `BigInt` / `Set` / `Map` key serializer | Built-in (`serializeKey`) | `cacheKeyFn` | Custom serialize | String keys |
 
@@ -557,6 +545,8 @@ Machine-readable specifications ship inside the published package at [`AGENTS.md
 | Failure source | `SingleFlight` | `StampedeShield` | `BatchFlight` |
 |---|---|---|---|
 | Upstream loader rejects | Waiters for that flight reject; key evicted for fresh retry | Cold foreground load rejects; background SWR failure serves stale and calls `onBackgroundError` | All keys in that batch reject |
+| Cache backend rejects | — | Throws unless `onCacheError` is passed (which fails open to `loader` / returns value) | — |
+| Per-caller `signal` aborts | Rejects only that caller; shared flight continues | Rejects only that caller; foreground/background loads continue | — |
 | `timeoutMs` expires | `AbortSignal` aborts; waiters reject | Loader `AbortSignal` aborts; cold load rejects | Batch `AbortSignal` aborts; batch rejects |
 | Item-level `Error` in batch result | — | — | Only that key rejects in `load()`; returned inline in `loadMany()` |
 | Missing key in `Map` batch result | — | — | Treated as per-item `Error` |

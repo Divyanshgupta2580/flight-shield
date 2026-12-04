@@ -9,7 +9,7 @@ Machine-readable guide for AI coding assistants using `flight-shield`.
 | Export | Kind | Purpose | Use when |
 |---|---|---|---|
 | `singleFlight` / `defaultSingleFlight` / `SingleFlight` | Value / Class | Deduplicate concurrent calls by string key | Multiple callers invoke the same read concurrently with identical parameters |
-| `StampedeShield` + `MemoryCacheAdapter` | Classes | SWR cache with XFetch early refresh + stampede protection | Caching read results where stale data may be served during background refresh |
+| `StampedeShield` + `MemoryCacheAdapter` + `createRedisAdapter` | Classes / Function | SWR cache with XFetch early refresh + stampede protection + 2-line Redis adapter | Caching read results where stale data may be served during background refresh |
 | `BatchFlight` | Class | Micro-batch uncoordinated `.load(key)` calls | Resolving N+1 lookup patterns across independent handlers/resolvers |
 | `serializeKey` | Function | Canonical, type-tagged key stringification | Building deterministic keys from nested objects, Sets, Maps, BigInts, Dates, RegExps |
 
@@ -69,25 +69,24 @@ await db.updateProduct(id, patch);
 await shield.softPurge(`product:${id}`);
 ```
 
-### 4. Custom `CacheAdapter<T>` contract (Redis)
+### 4. Redis `CacheAdapter<T>` in 2 lines (`createRedisAdapter`) & fail-open `onCacheError`
 
 ```ts
-import type { CacheAdapter, ShieldEnvelope } from "flight-shield";
+import { StampedeShield, createRedisAdapter } from "flight-shield";
 
-// CRITICAL: Set physical TTL using `pxMs` (= ttlMs + staleTtlMs), NOT `envelope.expiry`.
-class RedisAdapter<T> implements CacheAdapter<T> {
-  async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
-    const raw = await redis.get(key);
-    return raw ? (JSON.parse(raw) as ShieldEnvelope<T>) : undefined;
-  }
-  async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
-    if (pxMs <= 0) return;
-    await redis.set(key, JSON.stringify(envelope), { PX: Math.ceil(pxMs) });
-  }
-  async delete(key: string): Promise<void> {
-    await redis.del(key);
-  }
-}
+// Works with node-redis v4/v5, ioredis, and Upstash Redis (`mode: "upstash"`).
+const shield = new StampedeShield(createRedisAdapter(redisClient, { prefix: "app:" }));
+
+const result = await shield.getOrSetWithMeta(
+  `resource:${id}`,
+  (signal) => fetchResource(id, signal),
+  {
+    ttlMs: 30_000,
+    staleTtlMs: 120_000,
+    signal: req.signal, // rejects only this caller on client disconnect
+    onCacheError: (err, op, key) => logger.warn({ err, op, key }), // fail-open fallback
+  },
+);
 ```
 
 ### 5. N+1 batching (`BatchFlight`)
@@ -113,12 +112,25 @@ interface FlightOptions<T> {
   timeoutMs?: number;
   clone?: boolean | ((val: T) => T);
   maxFlightWindowMs?: number;
+  signal?: AbortSignal;
 }
 
 interface FlightResult<T> {
   value: T;
   shared: boolean;
   coalescedCount: number;
+}
+
+type CacheOperation = "get" | "set" | "delete";
+type CacheHitStatus = "fresh" | "stale" | "miss";
+
+interface ShieldResult<T> {
+  value: T;
+  status: CacheHitStatus;
+  revalidated: boolean;
+  shared: boolean;
+  coalescedCount: number;
+  cacheError: boolean;
 }
 
 interface ShieldEnvelope<T> {
@@ -140,6 +152,7 @@ interface ShieldOptions<T> extends FlightOptions<T> {
   beta?: number;
   shouldCache?: (value: T) => boolean;
   waitUntil?: (promise: Promise<unknown>) => void;
+  onCacheError?: (error: unknown, operation: CacheOperation, key: string) => void | Promise<void>;
   onBackgroundError?: (error: unknown, key: string) => void | Promise<void>;
 }
 
@@ -164,7 +177,7 @@ interface BatchOptions<K> {
 ## Package Metadata
 
 - **Name:** `flight-shield`
-- **Version:** 3.4.2
+- **Version:** 3.4.3
 - **License:** MIT
 - **Node.js:** >= 20.0.0
 - **Dependencies:** 0 runtime dependencies
