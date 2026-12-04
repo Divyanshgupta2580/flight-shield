@@ -177,7 +177,7 @@ interface BatchOptions<K> {
 ## Package Metadata
 
 - **Name:** `flight-shield`
-- **Version:** 3.4.3
+- **Version:** 3.4.4
 - **License:** MIT
 - **Node.js:** >= 20.0.0
 - **Dependencies:** 0 runtime dependencies

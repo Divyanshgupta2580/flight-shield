@@ -7,7 +7,7 @@ Only the latest minor release line receives security fixes and patches:
 | Version | Supported | Notes |
 |---------|-----------|-------|
 | `3.4.x` | Supported | Active security and bug fixes |
-| `3.0.x – 3.3.x` | Upgrade | Upgrade to `^3.4.3` for latest fixes |
+| `3.0.x – 3.3.x` | Upgrade | Upgrade to `^3.4.4` for latest fixes |
 | `< 3.0` | Unsupported | No longer maintained |
 
 ## Reporting a Vulnerability

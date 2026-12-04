@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.4.4] — 2026-12-04
+
+### Documentation
+
+- Updated `README.md` for npm and GitHub with a clean Helmet-style header (logo + heading, intro summary, and Quick start) without badge stickers, moving the `Map` comparison notes into the `Reference` section.
+
+---
+
 ## [3.4.3] — 2026-12-04
 
 ### Added
@@ -222,6 +230,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+[3.4.4]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.3...v3.4.4
 [3.4.3]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.2...v3.4.3
 [3.4.2]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/mayankcodes-dev/flight-shield/compare/v3.4.0...v3.4.1
