@@ -95,6 +95,11 @@ export class BatchFlight<K, V> {
     validateNonNegativeDuration('timeoutMs', this.timeoutMs);
   }
 
+  /** Returns the number of unique keys currently queued for the next batch flush. */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
   /** Queues `key` for the next batch flush and resolves with its individual value. */
   load(key: K): Promise<V> {
     try {
@@ -179,7 +184,8 @@ export class BatchFlight<K, V> {
     }, this.maxWindowMs);
   }
 
-  private flush(): void {
+  /** Triggers an immediate flush of currently pending keys (no-op if empty). */
+  flush(): void {
     if (this.pending.size === 0) {
       return;
     }
@@ -194,6 +200,30 @@ export class BatchFlight<K, V> {
     const keys = entries.map(({ key }) => key);
 
     void this.executeBatch(entries, keys);
+  }
+
+  /**
+   * Cancels any active flush timer and rejects all currently pending waiters
+   * with `reason`, returning the number of cleared entries.
+   */
+  clear(reason?: unknown): number {
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+
+    const count = this.pending.size;
+    if (count === 0) {
+      return 0;
+    }
+
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    const rejection = reason !== undefined ? reason : new Error('BatchFlight cleared');
+    for (const entry of entries) {
+      entry.reject(rejection);
+    }
+    return count;
   }
 
   private async executeBatch(

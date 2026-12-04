@@ -320,6 +320,56 @@ describe('BatchFlight', () => {
 
     await expect(pending).resolves.toBe('val:1');
   });
+
+  it('tracks pendingCount and flushes immediately with flush()', async () => {
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        return keys.map((k) => `val:${k}`);
+      },
+      { maxWindowMs: 5_000 },
+    );
+
+    expect(batch.pendingCount).toBe(0);
+    batch.flush(); // no-op when empty
+    expect(batches).toEqual([]);
+
+    const p1 = batch.load(1);
+    const p2 = batch.load(2);
+    const p2Dup = batch.load(2);
+    expect(batch.pendingCount).toBe(2);
+
+    batch.flush();
+    expect(batch.pendingCount).toBe(0);
+    await expect(Promise.all([p1, p2, p2Dup])).resolves.toEqual(['val:1', 'val:2', 'val:2']);
+    expect(batches).toEqual([[1, 2]]);
+  });
+
+  it('clear() cancels active timer, rejects pending waiters, and returns cleared count', async () => {
+    let called = false;
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        called = true;
+        return keys.map((k) => `val:${k}`);
+      },
+      { maxWindowMs: 5_000 },
+    );
+
+    expect(batch.clear()).toBe(0);
+
+    const p1 = batch.load(1);
+    const p2 = batch.load(2);
+    expect(batch.pendingCount).toBe(2);
+
+    const reason = new Error('shutting down');
+    expect(batch.clear(reason)).toBe(2);
+    expect(batch.pendingCount).toBe(0);
+
+    await expect(p1).rejects.toBe(reason);
+    await expect(p2).rejects.toBe(reason);
+    expect(called).toBe(false);
+  });
 });
 
 // =========================================================================
